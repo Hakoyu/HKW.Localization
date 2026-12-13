@@ -1,0 +1,4 @@
+﻿[*.cs]
+
+# CA1510: 使用 ArgumentNullException 引发帮助程序
+dotnet_diagnostic.CA1510.severity = none

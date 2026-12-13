@@ -1,0 +1,471 @@
+using System.Collections.Immutable;
+using System.ComponentModel;
+using HKW.Localization.SourceGenerator;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Diagnostics;
+using Microsoft.CodeAnalysis.Text;
+
+namespace HKW.Localization.Tests.Generators;
+
+[TestClass]
+public class LocalizationSourceGeneratorTests
+{
+    [TestMethod]
+    public void Generator_WhenSiblingFilesHaveMissingKeyOrPlaceholderMismatchOrOrphan_ShouldReportDiagnosticsWithLocations()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "zh-Hans.json", Scope = "Demo", ValidateSiblingFiles = true)]
+            public partial class DemoLang;
+            """;
+
+        const string primaryJson = """
+            {
+              "$meta": { "code": "zh-Hans", "nativeName": "简体中文" },
+              "Common": {
+                "Ok": "确定",
+                "Progress": "进度 {0}/{1}"
+              }
+            }
+            """;
+
+        const string brokenSiblingJson = """
+            {
+              "$meta": { "code": "en-US", "nativeName": "English" },
+              "Common": {
+                "Progress": "Progress {0}",
+                "OldUnusedKey": "Legacy"
+              }
+            }
+            """;
+
+        var result = RunGenerator(
+            sourceCode,
+            [
+                new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", primaryJson),
+                new InMemoryAdditionalText(@"C:\fake\Lang\en-US.json", brokenSiblingJson),
+            ]
+        );
+
+        var diagMap = result.Diagnostics.ToDictionary(d => d.Id, d => d);
+        Assert.IsTrue(
+            diagMap.ContainsKey("HKWLOC003"),
+            "Expected placeholder mismatch diagnostic HKWLOC003."
+        );
+        Assert.IsTrue(
+            diagMap.ContainsKey("HKWLOC004"),
+            "Expected missing key diagnostic HKWLOC004."
+        );
+        Assert.IsTrue(
+            diagMap.ContainsKey("HKWLOC005"),
+            "Expected orphan key diagnostic HKWLOC005."
+        );
+        Assert.AreNotEqual(Location.None, diagMap["HKWLOC003"].Location);
+        Assert.AreNotEqual(Location.None, diagMap["HKWLOC005"].Location);
+        Assert.HasCount(1, result.GeneratedTrees);
+
+        var generatedText = result.GeneratedTrees[0].GetText().ToString();
+        Assert.IsTrue(
+            generatedText.Contains(
+                "public string Format_Common_Progress(object? arg0, object? arg1)"
+            )
+        );
+        Assert.IsTrue(generatedText.Contains("/// 确定"));
+        Assert.IsTrue(generatedText.Contains("LocalizationKeyRegistry.RegisterEnum<DemoLangKey>"));
+    }
+
+    [TestMethod]
+    public void Generator_WhenJsonIsInvalidOrHasDuplicateKeyOrUnterminatedComment_ShouldReportHkwLoc001()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "zh-Hans.json")]
+            public partial class BadLang;
+            """;
+
+        var invalidCases = new[]
+        {
+            """{ "Broken": 12345 }""",
+            """{ "Dup": "a", "Dup": "b" }""",
+            """{ /* unterminated comment "A": "b" }""",
+            """{ "$meta": { "bad": truexyz }, "A": "b" }""",
+        };
+
+        foreach (var json in invalidCases)
+        {
+            var result = RunGenerator(
+                sourceCode,
+                [new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", json)]
+            );
+
+            var diag = result.Diagnostics.FirstOrDefault(d => d.Id == "HKWLOC001");
+            Assert.IsNotNull(diag, $"Expected HKWLOC001 for JSON: {json}");
+            Assert.AreNotEqual(Location.None, diag.Location);
+        }
+    }
+
+    [TestMethod]
+    public void Generator_ShouldReportHkwLoc002_006_007_008_009()
+    {
+        // HKWLOC002 (标识符冲突 + 保留成员名) & HKWLOC008 (超上限占位符)
+        const string conflictSource = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "zh-Hans.json")]
+            public partial class ConflictLang;
+            """;
+        const string conflictJson = """
+            {
+              "A-B": "one",
+              "A_B": "two",
+              "Instance": "reserved",
+              "TooMany": "Index {99}"
+            }
+            """;
+        var conflictResult = RunGenerator(
+            conflictSource,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", conflictJson)]
+        );
+        Assert.IsGreaterThanOrEqualTo(
+            2,
+            conflictResult.Diagnostics.Count(d => d.Id == "HKWLOC002")
+        );
+        Assert.IsTrue(conflictResult.Diagnostics.Any(d => d.Id == "HKWLOC008"));
+
+        // HKWLOC006 (主文件缺失)
+        const string missingFileSource = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "not-found.json")]
+            public partial class MissingFileLang;
+            """;
+        var missingResult = RunGenerator(missingFileSource, []);
+        var missingDiag = missingResult.Diagnostics.FirstOrDefault(d => d.Id == "HKWLOC006");
+        Assert.IsNotNull(missingDiag);
+        Assert.AreNotEqual(Location.None, missingDiag.Location);
+
+        // HKWLOC007 (非 partial / static / 泛型 / 嵌套类)
+        const string invalidClassesSource = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "zh-Hans.json")]
+            public class NotPartialLang;
+            [LocalizationClass(SourceFile = "zh-Hans.json")]
+            public static partial class StaticLang;
+            [LocalizationClass(SourceFile = "zh-Hans.json")]
+            public partial class GenericLang<T>;
+            public partial class Outer
+            {
+                [LocalizationClass(SourceFile = "zh-Hans.json")]
+                public partial class NestedLang;
+            }
+            """;
+        var invalidClassesResult = RunGenerator(
+            invalidClassesSource,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", """{ "Ok": "确定" }""")]
+        );
+        Assert.AreEqual(4, invalidClassesResult.Diagnostics.Count(d => d.Id == "HKWLOC007"));
+        Assert.IsEmpty(invalidClassesResult.GeneratedTrees);
+
+        // HKWLOC009 (多个同名主文件歧义)
+        const string ambiguousSource = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "zh-Hans.json")]
+            public partial class AmbiguousLang;
+            """;
+        var ambiguousResult = RunGenerator(
+            ambiguousSource,
+            [
+                new InMemoryAdditionalText(@"C:\fake\ModA\zh-Hans.json", """{ "Ok": "确定" }"""),
+                new InMemoryAdditionalText(@"C:\fake\ModB\zh-Hans.json", """{ "Ok": "确定" }"""),
+            ]
+        );
+        Assert.IsTrue(ambiguousResult.Diagnostics.Any(d => d.Id == "HKWLOC009"));
+    }
+
+    [TestMethod]
+    public void Generator_WhenKeyIsCSharpKeyword_ShouldEmitCompilableCodeWithoutIllegalFormatIdentifier()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "zh-Hans.json", Scope = "KeywordDemo")]
+            public partial class KeywordLang;
+            """;
+        const string json = """
+            {
+              "class": "类 {0}",
+              "event": "事件"
+            }
+            """;
+
+        var compilation = CreateCompilation(sourceCode);
+        var generator = new LocalizationSourceGenerator();
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            generators: [generator.AsSourceGenerator()],
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", json)]
+        );
+        driver = driver.RunGeneratorsAndUpdateCompilation(
+            compilation,
+            out var outputCompilation,
+            out var genDiagnostics
+        );
+
+        Assert.IsEmpty(genDiagnostics);
+        var compileErrors = outputCompilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.IsEmpty(
+            compileErrors,
+            string.Join(Environment.NewLine, compileErrors.Select(e => e.ToString()))
+        );
+
+        var generatedText = driver.GetRunResult().GeneratedTrees[0].GetText().ToString();
+        Assert.IsTrue(generatedText.Contains("public string @class =>"));
+        Assert.IsTrue(generatedText.Contains("public string Format_class(object? arg0) =>"));
+        Assert.IsFalse(generatedText.Contains("Format_@class"));
+    }
+
+    [TestMethod]
+    public void Generator_MsBuildPropertyMode_ShouldGenerateWithoutAttribute()
+    {
+        const string sourceCode = """
+            namespace Demo;
+            public class Dummy;
+            """;
+        const string json = """{ "Greeting": "Hello {0}" }""";
+
+        var optionsProvider = new InMemoryAnalyzerConfigOptionsProvider(
+            new Dictionary<string, string>
+            {
+                ["build_property.HkwLocalizationPrimaryFile"] = "en-US.json",
+                ["build_property.HkwLocalizationNamespace"] = "MyApp.I18n",
+                ["build_property.HkwLocalizationClassName"] = "AppText",
+                ["build_property.HkwLocalizationScope"] = "AppScope",
+                ["build_property.HkwLocalizationKeyEnumName"] = "AppTextKey",
+            }
+        );
+
+        var result = RunGenerator(
+            sourceCode,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\en-US.json", json)],
+            optionsProvider
+        );
+
+        Assert.IsEmpty(result.Diagnostics);
+        Assert.HasCount(1, result.GeneratedTrees);
+        var generated = result.GeneratedTrees[0].GetText().ToString();
+        Assert.IsTrue(generated.Contains("namespace MyApp.I18n;"));
+        Assert.IsTrue(generated.Contains("public enum AppTextKey"));
+        Assert.IsTrue(generated.Contains("public partial class AppText"));
+        Assert.IsTrue(generated.Contains("public const string ScopeName = \"AppScope\";"));
+    }
+
+    [TestMethod]
+    public void Generator_IncrementalCaching_ShouldHitCacheOnUnrelatedSyntaxEdit()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "zh-Hans.json", Scope = "CacheDemo")]
+            public partial class CacheLang;
+            """;
+        const string json = """{ "Common": { "Save": "保存" } }""";
+
+        var compilation1 = CreateCompilation(sourceCode);
+        var generator = new LocalizationSourceGenerator().AsSourceGenerator();
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            generators: [generator],
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", json)],
+            driverOptions: new GeneratorDriverOptions(
+                IncrementalGeneratorOutputKind.None,
+                trackIncrementalGeneratorSteps: true
+            )
+        );
+
+        driver = driver.RunGenerators(compilation1);
+        var firstRun = driver.GetRunResult().Results[0];
+        Assert.HasCount(1, firstRun.GeneratedSources);
+
+        // 追加与本地化完全无关的新语法树, 二次运行所有源输出步骤应命中增量缓存 (Cached)
+        var compilation2 = compilation1.AddSyntaxTrees(
+            CSharpSyntaxTree.ParseText(
+                "namespace Demo { public class Unrelated { public int X => 1; } }"
+            )
+        );
+        driver = driver.RunGenerators(compilation2);
+        var secondRun = driver.GetRunResult().Results[0];
+
+        Assert.IsTrue(secondRun.TrackedOutputSteps.Count > 0);
+        foreach (var step in secondRun.TrackedOutputSteps.Values.SelectMany(x => x))
+        {
+            foreach (var output in step.Outputs)
+            {
+                Assert.AreEqual(
+                    IncrementalStepRunReason.Cached,
+                    output.Reason,
+                    "Expected incremental generator output to be cached on unrelated edit."
+                );
+            }
+        }
+    }
+
+    [TestMethod]
+    public void Generator_ShouldEscapeUnicodeLineSeparatorsAndUseGlobalQualifiedFrameworkTypes()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo
+            {
+                [LocalizationClass(SourceFile = "zh-Hans.json")]
+                public partial class SafeLang;
+                public class LocalizationManager { }
+            }
+            """;
+        const string json = """{ "Line": "A\u2028B\u2029C" }""";
+
+        var compilation = CreateCompilation(sourceCode);
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            generators: [new LocalizationSourceGenerator().AsSourceGenerator()],
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", json)]
+        );
+        driver = driver.RunGeneratorsAndUpdateCompilation(
+            compilation,
+            out var outputCompilation,
+            out var generatorDiagnostics
+        );
+
+        Assert.IsEmpty(generatorDiagnostics);
+        Assert.IsEmpty(
+            outputCompilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error),
+            string.Join(
+                Environment.NewLine,
+                outputCompilation
+                    .GetDiagnostics()
+                    .Where(d => d.Severity == DiagnosticSeverity.Error)
+                    .Select(d => d.ToString())
+            )
+        );
+
+        var generated = driver.GetRunResult().GeneratedTrees[0].GetText().ToString();
+        Assert.IsTrue(generated.Contains("\\u2028"));
+        Assert.IsTrue(generated.Contains("\\u2029"));
+        Assert.IsTrue(generated.Contains("global::HKW.Localization.LocalizationManager"));
+        Assert.IsTrue(generated.Contains("public string GetText(SafeLangKey key)"));
+    }
+
+    [TestMethod]
+    public void Generator_ShouldRejectMsBuildInvalidIdentifiersAndStrictJsonMeta()
+    {
+        const string sourceCode = "namespace Demo; public class Dummy;";
+        var optionsProvider = new InMemoryAnalyzerConfigOptionsProvider(
+            new Dictionary<string, string>
+            {
+                ["build_property.HkwLocalizationPrimaryFile"] = "en-US.json",
+                ["build_property.HkwLocalizationClassName"] = "123Bad",
+            }
+        );
+        var result = RunGenerator(
+            sourceCode,
+            [
+                new InMemoryAdditionalText(
+                    @"C:\fake\Lang\en-US.json",
+                    """{ "$meta": { "code": 1, "broken": true "missingComma": false }, "Key": "Value" }"""
+                ),
+            ],
+            optionsProvider
+        );
+
+        Assert.IsTrue(result.Diagnostics.Any(d => d.Id == "HKWLOC007"));
+        Assert.IsFalse(result.GeneratedTrees.Any());
+    }
+
+    private static CSharpCompilation CreateCompilation(string sourceCode)
+    {
+        var syntaxTree = CSharpSyntaxTree.ParseText(sourceCode, path: @"C:\fake\Demo.cs");
+        var trustedAssemblies = (string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")
+            ?? string.Empty;
+        var refs = trustedAssemblies
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))
+            .ToList();
+
+        var coreLocation = typeof(LocalizationClassAttribute).Assembly.Location;
+        if (
+            refs.Any(r =>
+                string.Equals(r.Display, coreLocation, StringComparison.OrdinalIgnoreCase)
+            )
+            is false
+        )
+            refs.Add(MetadataReference.CreateFromFile(coreLocation));
+
+        var notifyLocation = typeof(INotifyPropertyChanged).Assembly.Location;
+        if (
+            refs.Any(r =>
+                string.Equals(r.Display, notifyLocation, StringComparison.OrdinalIgnoreCase)
+            )
+            is false
+        )
+            refs.Add(MetadataReference.CreateFromFile(notifyLocation));
+
+        return CSharpCompilation.Create(
+            assemblyName: "GeneratorTestAssembly",
+            syntaxTrees: [syntaxTree],
+            references: refs,
+            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
+        );
+    }
+
+    private static GeneratorDriverRunResult RunGenerator(
+        string sourceCode,
+        IEnumerable<AdditionalText> additionalTexts,
+        AnalyzerConfigOptionsProvider? optionsProvider = null
+    )
+    {
+        var compilation = CreateCompilation(sourceCode);
+        var generator = new LocalizationSourceGenerator();
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            generators: [generator.AsSourceGenerator()],
+            additionalTexts: ImmutableArray.CreateRange(additionalTexts),
+            optionsProvider: optionsProvider
+        );
+        driver = driver.RunGenerators(compilation);
+        return driver.GetRunResult();
+    }
+
+    private sealed class InMemoryAdditionalText(string path, string content) : AdditionalText
+    {
+        public override string Path { get; } = path;
+
+        public override SourceText GetText(CancellationToken cancellationToken = default) =>
+            SourceText.From(content);
+    }
+
+    private sealed class InMemoryAnalyzerConfigOptionsProvider(
+        Dictionary<string, string> globalValues
+    ) : AnalyzerConfigOptionsProvider
+    {
+        private readonly InMemoryAnalyzerConfigOptions _global = new(globalValues);
+        private readonly InMemoryAnalyzerConfigOptions _empty = new(
+            new Dictionary<string, string>()
+        );
+
+        public override AnalyzerConfigOptions GlobalOptions => _global;
+
+        public override AnalyzerConfigOptions GetOptions(SyntaxTree tree) => _empty;
+
+        public override AnalyzerConfigOptions GetOptions(AdditionalText textFile) => _empty;
+    }
+
+    private sealed class InMemoryAnalyzerConfigOptions(Dictionary<string, string> values)
+        : AnalyzerConfigOptions
+    {
+        public override bool TryGetValue(string key, out string value) =>
+            values.TryGetValue(key, out value!);
+    }
+}

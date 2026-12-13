@@ -1,0 +1,238 @@
+using Avalonia;
+using Avalonia.Data;
+using Avalonia.Data.Converters;
+using Avalonia.Markup.Xaml;
+
+namespace HKW.Localization.Avalonia.Extensions;
+
+/// <summary>
+/// 通用零反射热切换本地化标记扩展基类 (业务项目可继承为 5 行强类型枚举特化版本, 如 {loc:AppTr Studio_ExportCurrent})
+/// </summary>
+public abstract class LocalizedTextExtensionBase : MarkupExtension
+{
+    /// <summary>
+    /// 动态格式化参数 0 (可绑定 ViewModel 属性, 数值变更或语言切换均自动重算)
+    /// </summary>
+    public BindingBase? Arg0 { get; set; }
+
+    /// <summary>
+    /// 动态格式化参数 1
+    /// </summary>
+    public BindingBase? Arg1 { get; set; }
+
+    /// <summary>
+    /// 动态格式化参数 2
+    /// </summary>
+    public BindingBase? Arg2 { get; set; }
+
+    /// <summary>
+    /// 动态格式化参数 3
+    /// </summary>
+    public BindingBase? Arg3 { get; set; }
+
+    /// <summary>
+    /// 子类实现: 返回对应键的响应式文本流
+    /// </summary>
+    protected abstract IObservable<string> ResolveObservable();
+
+    /// <summary>
+    /// 子类实现: 返回对应作用域 (用于取 CurrentCultureInfo 与 ITextFormatter)
+    /// </summary>
+    protected abstract ILocalizationScope ResolveScope();
+
+    /// <summary>
+    /// 向 XAML 目标属性提供响应式绑定或动态多参数 MultiBinding
+    /// </summary>
+    public override object ProvideValue(IServiceProvider serviceProvider)
+    {
+        var textBinding = ResolveObservable().ToBinding();
+        var argBindings = CollectArgs();
+        if (argBindings.Count == 0)
+            return textBinding;
+
+        var scope = ResolveScope();
+        var multi = new MultiBinding
+        {
+            Converter = new FuncMultiValueConverter<object?, string>(values =>
+            {
+                var list = values as IList<object?> ?? values.ToList();
+                if (list.Count == 0)
+                    return string.Empty;
+
+                var templateRaw = SanitizeBindingValue(list[0]);
+                var template = templateRaw?.ToString() ?? string.Empty;
+                var args = new object?[list.Count - 1];
+                for (var i = 1; i < list.Count; i++)
+                    args[i - 1] = SanitizeBindingValue(list[i]);
+
+                return scope.FormatTemplate(template, args);
+            }),
+        };
+
+        multi.Bindings.Add(textBinding);
+        foreach (var b in argBindings)
+            multi.Bindings.Add(b);
+        return multi;
+    }
+
+    private static object? SanitizeBindingValue(object? value)
+    {
+        if (ReferenceEquals(value, AvaloniaProperty.UnsetValue))
+            return string.Empty;
+
+        if (value is BindingNotification notification)
+            return notification.HasValue ? SanitizeBindingValue(notification.Value) : string.Empty;
+
+        return value;
+    }
+
+    private List<BindingBase> CollectArgs()
+    {
+        var args = new[] { Arg0, Arg1, Arg2, Arg3 };
+        var lastIndex = -1;
+        for (var i = args.Length - 1; i >= 0; i--)
+        {
+            if (args[i] is not null)
+            {
+                lastIndex = i;
+                break;
+            }
+        }
+
+        if (lastIndex < 0)
+            return [];
+
+        // 保留参数槽位, 防止仅设置 Arg1 时被错误压缩为格式化参数 {0}
+        var list = new List<BindingBase>(lastIndex + 1);
+        for (var i = 0; i <= lastIndex; i++)
+            list.Add(args[i] ?? new Binding { Source = string.Empty });
+        return list;
+    }
+}
+
+/// <summary>
+/// 通用零反射热切换 AXAML 标记扩展, 同时支持字符串键与已注册的强类型本地化键枚举:
+/// 示例: {loc:Tr Common.Save, Scope=App}, {loc:Tr {x:Static lang:AppLangKey.Common_Save}},
+/// 或 {loc:Tr Common.Found, Scope=App, Arg0={Binding Count}}
+/// </summary>
+public sealed class TrExtension : LocalizedTextExtensionBase
+{
+    /// <summary>
+    /// 展平后的字符串键名 (如 "Common.Save") 或强类型本地化键枚举 (如 AppLangKey.Common_Save)
+    /// </summary>
+    public object? Key { get; set; }
+
+    /// <summary>
+    /// 所属本地化作用域名称 (传入已注册强类型枚举且省略 Scope 时自动推断对应作用域, 否则默认 "Default")
+    /// </summary>
+    public string? Scope { get; set; }
+
+    /// <summary>
+    /// 未命中时的回退文本 (传入已注册强类型枚举时默认自动回退为主语言原文, 否则回退为键名本身)
+    /// </summary>
+    public string? Fallback { get; set; }
+
+    /// <summary>
+    /// 可选绑定的 LocalizationManager 实例 (为 null 时默认使用 LocalizationManager.Default)
+    /// </summary>
+    public LocalizationManager? Manager { get; set; }
+
+    /// <summary>
+    /// 初始化空的 TrExtension
+    /// </summary>
+    public TrExtension() { }
+
+    /// <summary>
+    /// 使用字符串键或强类型枚举键初始化 TrExtension
+    /// </summary>
+    /// <param name="key">本地化字符串键或强类型键枚举</param>
+    public TrExtension(object key)
+    {
+        Key = key;
+    }
+
+    private (string ScopeName, string RawKey, string FallbackText) ResolveEntry()
+    {
+        if (
+            Key is Enum enumKey
+            && LocalizationKeyRegistry.TryResolve(
+                enumKey,
+                out var registeredScope,
+                out var registeredKey,
+                out var registeredFallback
+            )
+        )
+        {
+            var resolvedScope = string.IsNullOrWhiteSpace(Scope) ? registeredScope : Scope.Trim();
+            var resolvedFallback = Fallback ?? registeredFallback;
+            return (resolvedScope, registeredKey, resolvedFallback);
+        }
+
+        var keyString = Key?.ToString() ?? string.Empty;
+        var finalScope = string.IsNullOrWhiteSpace(Scope) ? "Default" : Scope.Trim();
+        return (finalScope, keyString, Fallback ?? keyString);
+    }
+
+    /// <summary>
+    /// 解析目标本地化作用域
+    /// </summary>
+    protected override ILocalizationScope ResolveScope()
+    {
+        var (scopeName, _, _) = ResolveEntry();
+        var manager = Manager ?? LocalizationManager.Default;
+        return manager.GetScope(scopeName);
+    }
+
+    /// <summary>
+    /// 解析对应键的响应式文本流
+    /// </summary>
+    protected override IObservable<string> ResolveObservable()
+    {
+        var (scopeName, rawKey, fallbackText) = ResolveEntry();
+        var manager = Manager ?? LocalizationManager.Default;
+        return manager.GetScope(scopeName).Observe(rawKey, fallbackText);
+    }
+}
+
+/// <summary>
+/// 强类型枚举标记扩展基类: 业务项目只需继承 5 行即可在 AXAML 中直接写 {loc:AppTr Studio_ExportCurrent} (编译期防拼错)
+/// </summary>
+/// <typeparam name="TKeyEnum">源生成器产出的强类型 Key 枚举类型</typeparam>
+public abstract class TypedTrExtension<TKeyEnum> : LocalizedTextExtensionBase
+    where TKeyEnum : struct, Enum
+{
+    /// <summary>
+    /// 强类型本地化键枚举值
+    /// </summary>
+    public TKeyEnum Key { get; set; }
+
+    /// <summary>
+    /// 初始化空的强类型标记扩展
+    /// </summary>
+    protected TypedTrExtension() { }
+
+    /// <summary>
+    /// 使用指定强类型键枚举初始化标记扩展
+    /// </summary>
+    /// <param name="key">强类型键枚举值</param>
+    protected TypedTrExtension(TKeyEnum key)
+    {
+        Key = key;
+    }
+
+    /// <summary>
+    /// 将枚举映射为原始展平键名
+    /// </summary>
+    protected abstract string GetRawKey(TKeyEnum key);
+
+    /// <summary>
+    /// 将枚举映射为主语言回退原文
+    /// </summary>
+    protected abstract string GetFallback(TKeyEnum key);
+
+    /// <summary>
+    /// 解析对应强类型键的响应式文本流
+    /// </summary>
+    protected override IObservable<string> ResolveObservable() =>
+        ResolveScope().Observe(GetRawKey(Key), GetFallback(Key));
+}

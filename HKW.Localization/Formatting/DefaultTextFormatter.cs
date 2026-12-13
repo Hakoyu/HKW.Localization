@@ -1,0 +1,527 @@
+using System.Globalization;
+using System.Text;
+
+namespace HKW.Localization.Formatting;
+
+/// <summary>
+/// 默认文本格式化器: 支持标准 .NET 索引格式 ({0}, {0:N2}) 与轻量 ICU 风格复数语法 ({0, plural, =0{无} one{1项} other{{0}项}} 或 other{#项})
+/// </summary>
+public sealed class DefaultTextFormatter : ITextFormatter
+{
+    /// <summary>
+    /// 全局共享的默认格式化器单例
+    /// </summary>
+    public static DefaultTextFormatter Instance { get; } = new();
+
+    /// <summary>
+    /// 使用指定文化格式化模板文本, 遇到格式错误时回退为原始模板
+    /// </summary>
+    /// <param name="template">待格式化的模板字符串</param>
+    /// <param name="culture">目标区域文化</param>
+    /// <param name="args">格式化参数数组</param>
+    public string Format(string template, CultureInfo culture, object?[] args)
+    {
+        TryFormat(template, culture, args, out var result, out _);
+        return result;
+    }
+
+    /// <summary>
+    /// 尝试格式化模板文本, 若发生格式错误则返回 false 并输出异常与回退模板
+    /// </summary>
+    /// <param name="template">待格式化的模板字符串</param>
+    /// <param name="culture">目标区域文化</param>
+    /// <param name="args">格式化参数数组</param>
+    /// <param name="formatted">格式化成功时的结果文本, 失败时回退为原始模板</param>
+    /// <param name="error">发生格式错误时的异常对象</param>
+    public bool TryFormat(
+        string template,
+        CultureInfo culture,
+        object?[] args,
+        out string formatted,
+        out Exception? error
+    )
+    {
+        error = null;
+        if (string.IsNullOrEmpty(template))
+        {
+            formatted = template;
+            return true;
+        }
+
+        var safeArgs = args ?? [];
+        if (safeArgs.Length == 0)
+        {
+            if (template.IndexOf('{') < 0 && template.IndexOf('}') < 0)
+            {
+                formatted = template;
+                return true;
+            }
+
+            try
+            {
+                formatted = string.Format(culture, template, safeArgs);
+                return true;
+            }
+            catch (FormatException ex)
+            {
+                error = ex;
+                formatted = template;
+                return false;
+            }
+        }
+
+        try
+        {
+            var processed = template.Contains("plural", StringComparison.OrdinalIgnoreCase)
+                ? ExpandPluralBlocks(template, culture, safeArgs)
+                : template;
+
+            formatted = string.Format(culture, processed, safeArgs);
+            return true;
+        }
+        catch (FormatException ex)
+        {
+            error = ex;
+            formatted = template;
+            return false;
+        }
+    }
+
+    private static string ExpandPluralBlocks(string template, CultureInfo culture, object?[] args)
+    {
+        var sb = new StringBuilder(template.Length);
+        var i = 0;
+        while (i < template.Length)
+        {
+            if (template[i] == '{')
+            {
+                if (i + 1 < template.Length && template[i + 1] == '{')
+                {
+                    sb.Append("{{");
+                    i += 2;
+                    continue;
+                }
+
+                if (
+                    TryParsePluralBlock(
+                        template,
+                        i,
+                        out var argIndex,
+                        out var cases,
+                        out var endIdx
+                    )
+                )
+                {
+                    var selected = SelectPluralCase(
+                        cases,
+                        argIndex >= 0 && argIndex < args.Length ? args[argIndex] : null,
+                        culture
+                    );
+                    var expanded = ReplaceHashPlaceholder(selected, argIndex);
+                    if (expanded.Contains("plural", StringComparison.OrdinalIgnoreCase))
+                        expanded = ExpandPluralBlocks(expanded, culture, args);
+                    sb.Append(expanded);
+                    i = endIdx + 1;
+                    continue;
+                }
+            }
+            else if (template[i] == '}' && i + 1 < template.Length && template[i + 1] == '}')
+            {
+                sb.Append("}}");
+                i += 2;
+                continue;
+            }
+
+            sb.Append(template[i]);
+            i++;
+        }
+
+        return sb.ToString();
+    }
+
+    private static string ReplaceHashPlaceholder(string body, int argIndex)
+    {
+        if (body.IndexOf('#') < 0)
+            return body;
+
+        var replacement = "{" + argIndex.ToString(CultureInfo.InvariantCulture) + "}";
+        var sb = new StringBuilder(body.Length + 8);
+        var depth = 0;
+        var i = 0;
+
+        while (i < body.Length)
+        {
+            var ch = body[i];
+
+            if (depth == 0)
+            {
+                // 支持 \# 与 ICU '#' 字面转义, 避免破坏字面 # 字符
+                if (ch == '\\' && i + 1 < body.Length && body[i + 1] == '#')
+                {
+                    sb.Append('#');
+                    i += 2;
+                    continue;
+                }
+
+                if (ch == '\'' && i + 2 < body.Length && body[i + 1] == '#' && body[i + 2] == '\'')
+                {
+                    sb.Append('#');
+                    i += 3;
+                    continue;
+                }
+
+                if (ch == '#')
+                {
+                    sb.Append(replacement);
+                    i++;
+                    continue;
+                }
+            }
+
+            if (ch == '{')
+            {
+                if (i + 1 < body.Length && body[i + 1] == '{')
+                {
+                    sb.Append("{{");
+                    i += 2;
+                    continue;
+                }
+                depth++;
+                sb.Append(ch);
+                i++;
+                continue;
+            }
+
+            if (ch == '}')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                    sb.Append(ch);
+                    i++;
+                    continue;
+                }
+
+                if (i + 1 < body.Length && body[i + 1] == '}')
+                {
+                    sb.Append("}}");
+                    i += 2;
+                    continue;
+                }
+
+                sb.Append(ch);
+                i++;
+                continue;
+            }
+
+            sb.Append(ch);
+            i++;
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool TryParsePluralBlock(
+        string text,
+        int startBrace,
+        out int argIndex,
+        out List<(string Selector, string Body)> cases,
+        out int closingBrace
+    )
+    {
+        argIndex = -1;
+        cases = [];
+        closingBrace = -1;
+
+        var comma1 = text.IndexOf(',', startBrace + 1);
+        if (comma1 < 0)
+            return false;
+
+        var idxToken = text.Substring(startBrace + 1, comma1 - startBrace - 1).Trim();
+        if (
+            int.TryParse(idxToken, NumberStyles.Integer, CultureInfo.InvariantCulture, out argIndex)
+                is false
+            || argIndex < 0
+        )
+            return false;
+
+        var comma2 = text.IndexOf(',', comma1 + 1);
+        if (comma2 < 0)
+            return false;
+
+        var kindToken = text.Substring(comma1 + 1, comma2 - comma1 - 1).Trim();
+        if (string.Equals(kindToken, "plural", StringComparison.OrdinalIgnoreCase) is false)
+            return false;
+
+        var pos = comma2 + 1;
+        while (pos < text.Length)
+        {
+            while (pos < text.Length && char.IsWhiteSpace(text[pos]))
+                pos++;
+
+            if (pos < text.Length && text[pos] == '}')
+            {
+                closingBrace = pos;
+                return cases.Count > 0;
+            }
+
+            var selStart = pos;
+            while (
+                pos < text.Length
+                && text[pos] != '{'
+                && text[pos] != '}'
+                && char.IsWhiteSpace(text[pos]) is false
+            )
+                pos++;
+            var selector = text.Substring(selStart, pos - selStart).Trim();
+
+            while (pos < text.Length && char.IsWhiteSpace(text[pos]))
+                pos++;
+
+            if (pos >= text.Length || text[pos] != '{' || string.IsNullOrEmpty(selector))
+                return false;
+
+            // 读取嵌套平衡大括号内部文本 (区分字面转义 {{ / }} 与嵌套占位符/复数块, 正确处理 {{{0}}} 等边界)
+            pos++;
+            var bodyStart = pos;
+            var depth = 1;
+            var escapedBraceBalance = 0;
+            while (pos < text.Length && depth > 0)
+            {
+                if (text[pos] == '{')
+                {
+                    if (pos + 1 < text.Length && text[pos + 1] == '{')
+                    {
+                        escapedBraceBalance++;
+                        pos += 2;
+                        continue;
+                    }
+                    depth++;
+                    pos++;
+                }
+                else if (text[pos] == '}')
+                {
+                    // 处于内层嵌套 (depth > 1) 时优先闭合内层占位符/复数块, 仅在分支顶层 (depth == 1) 按转义配对消费 }}
+                    if (depth > 1)
+                    {
+                        depth--;
+                        pos++;
+                    }
+                    else if (
+                        escapedBraceBalance > 0
+                        && pos + 1 < text.Length
+                        && text[pos + 1] == '}'
+                    )
+                    {
+                        escapedBraceBalance--;
+                        pos += 2;
+                    }
+                    else
+                    {
+                        depth--;
+                        pos++;
+                    }
+                }
+                else
+                {
+                    pos++;
+                }
+            }
+
+            if (depth != 0)
+                return false;
+
+            var body = text.Substring(bodyStart, pos - bodyStart - 1);
+            cases.Add((selector, body));
+        }
+
+        return false;
+    }
+
+    private static string SelectPluralCase(
+        List<(string Selector, string Body)> cases,
+        object? rawValue,
+        CultureInfo culture
+    )
+    {
+        var hasNumber = TryConvertDouble(rawValue, out var num);
+
+        // 1. 精确数字匹配 (=0, =1, =2)
+        if (hasNumber)
+        {
+            foreach (var (selector, body) in cases)
+            {
+                if (
+                    selector.Length > 1
+                    && selector[0] == '='
+                    && double.TryParse(
+                        selector.Substring(1),
+                        NumberStyles.Any,
+                        CultureInfo.InvariantCulture,
+                        out var target
+                    )
+                    && Math.Abs(num - target) < 1e-9
+                )
+                {
+                    return body;
+                }
+            }
+        }
+
+        // 2. 基于区域文化的 CLDR 复数分类匹配 (zero / one / two / few / many / other)
+        var category = hasNumber ? ResolvePluralCategory(num, culture) : "other";
+        foreach (var (selector, body) in cases)
+        {
+            if (string.Equals(selector, category, StringComparison.OrdinalIgnoreCase))
+                return body;
+        }
+
+        foreach (var (selector, body) in cases)
+        {
+            if (string.Equals(selector, "other", StringComparison.OrdinalIgnoreCase))
+                return body;
+        }
+
+        return cases[cases.Count - 1].Body;
+    }
+
+    private static string ResolvePluralCategory(double value, CultureInfo culture)
+    {
+        var abs = Math.Abs(value);
+        var isInteger = Math.Abs(abs - Math.Truncate(abs)) < 1e-9;
+        var intVal = isInteger ? (long)Math.Truncate(abs) : -1;
+        var lang = culture?.TwoLetterISOLanguageName ?? string.Empty;
+
+        // 东亚语言 (中/日/韩/越/泰等) 无语法复数分类, 仅靠精确 =0/=1 或 other
+        if (
+            string.Equals(lang, "zh", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(lang, "ja", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(lang, "ko", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(lang, "vi", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(lang, "th", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            // 兼顾常见简化模板 (如中文模板中写了 one{1 个文件} 时, 精确值为 1 仍允许命中 one)
+            if (isInteger && intVal == 1)
+                return "one";
+            return "other";
+        }
+
+        // 法语 / 巴西葡萄牙语等: 0 与 1 归属 one
+        if (
+            string.Equals(lang, "fr", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(lang, "pt", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            if (isInteger && (intVal == 0 || intVal == 1))
+                return "one";
+            return "other";
+        }
+
+        // 俄语 / 乌克兰语等东斯拉夫语族: one / few / many / other
+        if (
+            string.Equals(lang, "ru", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(lang, "uk", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            if (isInteger is false)
+                return "other";
+            var mod10 = intVal % 10;
+            var mod100 = intVal % 100;
+            if (mod10 == 1 && mod100 != 11)
+                return "one";
+            if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14))
+                return "few";
+            return "many";
+        }
+
+        // 波兰语: one / few / many / other
+        if (string.Equals(lang, "pl", StringComparison.OrdinalIgnoreCase))
+        {
+            if (isInteger is false)
+                return "other";
+            if (intVal == 1)
+                return "one";
+            var mod10 = intVal % 10;
+            var mod100 = intVal % 100;
+            if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14))
+                return "few";
+            return "many";
+        }
+
+        // 阿拉伯语: zero / one / two / few / many / other
+        if (string.Equals(lang, "ar", StringComparison.OrdinalIgnoreCase))
+        {
+            if (isInteger is false)
+                return "other";
+            if (intVal == 0)
+                return "zero";
+            if (intVal == 1)
+                return "one";
+            if (intVal == 2)
+                return "two";
+            var mod100 = intVal % 100;
+            if (mod100 >= 3 && mod100 <= 10)
+                return "few";
+            if (mod100 >= 11 && mod100 <= 99)
+                return "many";
+            return "other";
+        }
+
+        // 默认英语/西欧规则: 整数 1 为 one, 其余 (含 0) 为 other
+        if (isInteger && intVal == 1)
+            return "one";
+        return "other";
+    }
+
+    private static bool TryConvertDouble(object? value, out double number)
+    {
+        switch (value)
+        {
+            case int i:
+                number = i;
+                return true;
+            case uint ui:
+                number = ui;
+                return true;
+            case long l:
+                number = l;
+                return true;
+            case ulong ul:
+                number = ul;
+                return true;
+            case double d:
+                number = d;
+                return true;
+            case float f:
+                number = f;
+                return true;
+            case decimal m:
+                number = (double)m;
+                return true;
+            case short s:
+                number = s;
+                return true;
+            case ushort us:
+                number = us;
+                return true;
+            case byte b:
+                number = b;
+                return true;
+            case sbyte sb:
+                number = sb;
+                return true;
+#if NET5_0_OR_GREATER
+            case nint ni:
+                number = ni;
+                return true;
+            case nuint nui:
+                number = nui;
+                return true;
+#endif
+            default:
+                number = 0;
+                return false;
+        }
+    }
+}

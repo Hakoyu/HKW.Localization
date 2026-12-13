@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <PackageDescription>Avalonia UI bindings, markup extensions, RTL FlowDirection and hot-reload integration for HKW.Localization.</PackageDescription>
+    <PackageTags>Localization;I18N;Avalonia;HKW</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\HKW.Localization\HKW.Localization.csproj" />
+    <PackageReference Include="Avalonia" Version="12.2.1" />
+    <None Include="..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

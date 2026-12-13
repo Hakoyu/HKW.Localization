@@ -1,0 +1,996 @@
+using System.Collections.Immutable;
+using System.Globalization;
+using System.Text;
+using HKW.SourceGeneratorUtils;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Diagnostics;
+using Microsoft.CodeAnalysis.Text;
+
+namespace HKW.Localization.SourceGenerator;
+
+/// <summary>
+/// HKW.Localization Roslyn 增量源生成器:
+/// 从主语言 JSON 自动生成强类型 Key 枚举, 强类型代理类 (含中文/默认原文 XML 摘要注释与精确参数个数 Format_* 方法)
+/// 并在编译期同步校验同目录附属语言文件的占位符一致性, 缺键与孤儿键
+/// </summary>
+[Generator(LanguageNames.CSharp)]
+public sealed class LocalizationSourceGenerator : IIncrementalGenerator
+{
+    private const string LocalizationClassAttributeFullName =
+        "HKW.Localization.LocalizationClassAttribute";
+    private const int MaxPlaceholderCount = 32;
+
+    private static readonly HashSet<string> ReservedMemberNames = new(StringComparer.Ordinal)
+    {
+        "ScopeName",
+        "Instance",
+        "Scope",
+        "PropertyChanged",
+        "Create",
+        "Dispose",
+        "RaiseAllChanged",
+        "RegisterKeyMapping",
+        "GetKeyName",
+        "GetFallback",
+        "Get",
+        "Format",
+        "Observe",
+        "ObserveFormat",
+        "Equals",
+        "GetHashCode",
+        "GetType",
+        "ToString",
+        "Finalize",
+        "MemberwiseClone",
+    };
+
+    private static readonly DiagnosticDescriptor DiagInvalidJson = new(
+        id: "HKWLOC001",
+        title: "Invalid localization JSON",
+        messageFormat: "Failed to parse localization JSON '{0}': {1}",
+        category: "HKW.Localization",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true
+    );
+
+    private static readonly DiagnosticDescriptor DiagDuplicateIdentifier = new(
+        id: "HKWLOC002",
+        title: "Duplicate or reserved localization identifier",
+        messageFormat: "Localization key '{0}' produces duplicate or reserved C# identifier '{1}'",
+        category: "HKW.Localization",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true
+    );
+
+    private static readonly DiagnosticDescriptor DiagPlaceholderMismatch = new(
+        id: "HKWLOC003",
+        title: "Localization placeholder mismatch",
+        messageFormat: "Key '{0}' in '{1}' has placeholders [{2}], which does not match primary language [{3}]",
+        category: "HKW.Localization",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true
+    );
+
+    private static readonly DiagnosticDescriptor DiagMissingTranslationKey = new(
+        id: "HKWLOC004",
+        title: "Missing translation key in sibling language file",
+        messageFormat: "Key '{0}' defined in primary language is missing in '{1}'",
+        category: "HKW.Localization",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true
+    );
+
+    private static readonly DiagnosticDescriptor DiagOrphanTranslationKey = new(
+        id: "HKWLOC005",
+        title: "Orphan translation key in sibling language file",
+        messageFormat: "Key '{0}' in '{1}' does not exist in primary language file",
+        category: "HKW.Localization",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true
+    );
+
+    private static readonly DiagnosticDescriptor DiagPrimaryFileNotFound = new(
+        id: "HKWLOC006",
+        title: "Primary localization file not found",
+        messageFormat: "Primary localization file '{0}' for class '{1}' was not found in AdditionalFiles",
+        category: "HKW.Localization",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true
+    );
+
+    private static readonly DiagnosticDescriptor DiagInvalidClassDeclaration = new(
+        id: "HKWLOC007",
+        title: "Invalid LocalizationClass declaration",
+        messageFormat: "Class '{0}' marked with [LocalizationClass] is invalid: {1}",
+        category: "HKW.Localization",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true
+    );
+
+    private static readonly DiagnosticDescriptor DiagInvalidPlaceholder = new(
+        id: "HKWLOC008",
+        title: "Invalid localization placeholder index",
+        messageFormat: "Key '{0}' in '{1}' has invalid placeholder index '{2}' (must be in range [0, {3}])",
+        category: "HKW.Localization",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true
+    );
+
+    private static readonly DiagnosticDescriptor DiagAmbiguousPrimaryFile = new(
+        id: "HKWLOC009",
+        title: "Ambiguous primary localization file match",
+        messageFormat: "Primary localization file '{0}' for class '{1}' matched multiple AdditionalFiles: {2}",
+        category: "HKW.Localization",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true
+    );
+
+    public void Initialize(IncrementalGeneratorInitializationContext context)
+    {
+        // 1. 收集所有标记了 [LocalizationClass] 的类声明 (全值相等模型以保证增量缓存命中)
+        var classSpecs = context
+            .SyntaxProvider.ForAttributeWithMetadataName(
+                LocalizationClassAttributeFullName,
+                predicate: static (node, _) => node is ClassDeclarationSyntax,
+                transform: static (ctx, _) => ExtractClassTarget(ctx)
+            )
+            .Where(static x => x is not null)
+            .Select(static (x, _) => x!)
+            .Collect()
+            .Select(static (arr, _) => new EquatableArray<LocalizationTarget>(arr));
+
+        // 2. 收集 MSBuild 属性约定声明 (可选零代码方式)
+        var msbuildSpec = context.AnalyzerConfigOptionsProvider.Select(
+            static (opts, _) => ExtractMsBuildTarget(opts)
+        );
+
+        // 3. 收集全部 JSON AdditionalFiles
+        var jsonFiles = context
+            .AdditionalTextsProvider.Where(static f =>
+                f.Path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+            )
+            .Select(
+                static (f, ct) =>
+                    new JsonFileSnapshot(f.Path, f.GetText(ct)?.ToString() ?? string.Empty)
+            )
+            .Collect()
+            .Select(static (arr, _) => new EquatableArray<JsonFileSnapshot>(arr));
+
+        var combined = classSpecs.Combine(msbuildSpec).Combine(jsonFiles);
+
+        context.RegisterSourceOutput(combined, static (spc, data) =>
+        {
+            var targets = new List<LocalizationTarget>(data.Left.Left.Length + 1);
+            foreach (var target in data.Left.Left)
+                targets.Add(target);
+
+            if (data.Left.Right is not null)
+            {
+                var msbuildTarget = data.Left.Right;
+                var alreadyDeclared = targets.Any(t =>
+                    string.Equals(t.Namespace, msbuildTarget.Namespace, StringComparison.Ordinal)
+                    && string.Equals(t.ClassName, msbuildTarget.ClassName, StringComparison.Ordinal)
+                );
+                if (alreadyDeclared is false)
+                    targets.Add(msbuildTarget);
+            }
+
+            var files = data.Right.AsImmutableArray();
+            var validatedPrimaryPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var target in targets)
+                GenerateForTarget(spc, target, files, validatedPrimaryPaths);
+        });
+    }
+
+    private static LocalizationTarget? ExtractClassTarget(GeneratorAttributeSyntaxContext ctx)
+    {
+        if (
+            ctx.TargetNode is not ClassDeclarationSyntax classDecl
+            || ctx.TargetSymbol is not INamedTypeSymbol classSymbol
+        )
+            return null;
+
+        var attr = ctx.Attributes.FirstOrDefault(a =>
+            a.AttributeClass?.ToDisplayString() == LocalizationClassAttributeFullName
+        );
+        if (attr is null)
+            return null;
+
+        var location = CreateLocationInfo(classDecl.Identifier.GetLocation());
+
+        string? invalidReason = null;
+        if (classDecl.Modifiers.Any(SyntaxKind.PartialKeyword) is false)
+            invalidReason = "class must be declared partial";
+        else if (classSymbol.IsStatic)
+            invalidReason = "class cannot be static";
+        else if (classSymbol.IsGenericType)
+            invalidReason = "class cannot be generic";
+        else if (classSymbol.ContainingType is not null)
+            invalidReason = "nested classes are not supported";
+
+        var attributeParams = attr!.GetInfo()!;
+        var sourceFile = attributeParams.GetParamOrDefault(
+            nameof(LocalizationClassOptions.SourceFile),
+            LocalizationClassOptions.DefaultSourceFile
+        );
+        var scope = attributeParams.GetParamOrDefault(
+            nameof(LocalizationClassOptions.Scope),
+            (string?)null
+        );
+        var keyEnumName = attributeParams.GetParamOrDefault(
+            nameof(LocalizationClassOptions.KeyEnumName),
+            (string?)null
+        );
+        var validateSiblings = attributeParams.GetParamOrDefault(
+            nameof(LocalizationClassOptions.ValidateSiblingFiles),
+            true
+        );
+
+        sourceFile = string.IsNullOrWhiteSpace(sourceFile)
+            ? LocalizationClassOptions.DefaultSourceFile
+            : sourceFile.Trim();
+        scope = string.IsNullOrWhiteSpace(scope) ? null : scope!.Trim();
+        keyEnumName = string.IsNullOrWhiteSpace(keyEnumName) ? null : keyEnumName!.Trim();
+
+        var ns = classSymbol.ContainingNamespace.IsGlobalNamespace
+            ? string.Empty
+            : classSymbol.ContainingNamespace.ToDisplayString();
+        var className = classSymbol.Name;
+        var accessibility = classSymbol.DeclaredAccessibility.ToCode();
+        var finalKeyEnumName = keyEnumName ?? $"{className}Key";
+        invalidReason ??= GetIdentifierValidationError(ns, className, finalKeyEnumName);
+
+        return new LocalizationTarget(
+            ns,
+            className,
+            accessibility,
+            sourceFile,
+            scope ?? className,
+            finalKeyEnumName,
+            validateSiblings,
+            location,
+            invalidReason
+        );
+    }
+
+    private static LocalizationTarget? ExtractMsBuildTarget(AnalyzerConfigOptionsProvider provider)
+    {
+        var global = provider.GlobalOptions;
+        if (
+            global.TryGetValue("build_property.HkwLocalizationPrimaryFile", out var primaryFile)
+                is false
+            || string.IsNullOrWhiteSpace(primaryFile)
+        )
+        {
+            return null;
+        }
+
+        global.TryGetValue("build_property.HkwLocalizationNamespace", out var ns);
+        global.TryGetValue("build_property.HkwLocalizationClassName", out var className);
+        global.TryGetValue("build_property.HkwLocalizationScope", out var scope);
+        global.TryGetValue("build_property.HkwLocalizationKeyEnumName", out var keyEnumName);
+        global.TryGetValue("build_property.HkwLocalizationValidateSiblings", out var validateRaw);
+
+        var finalNamespace = string.IsNullOrWhiteSpace(ns) ? "Localization" : ns!.Trim();
+        var finalClass = string.IsNullOrWhiteSpace(className) ? "Lang" : className!.Trim();
+        var finalScope = string.IsNullOrWhiteSpace(scope) ? finalClass : scope!.Trim();
+        var finalKeyEnum = string.IsNullOrWhiteSpace(keyEnumName)
+            ? $"{finalClass}Key"
+            : keyEnumName!.Trim();
+        var validate =
+            string.Equals(validateRaw, "false", StringComparison.OrdinalIgnoreCase) is false;
+
+        return new LocalizationTarget(
+            finalNamespace,
+            finalClass,
+            "public",
+            primaryFile.Trim(),
+            finalScope,
+            finalKeyEnum,
+            validate,
+            null,
+            GetIdentifierValidationError(finalNamespace, finalClass, finalKeyEnum)
+        );
+    }
+
+    private static string? GetIdentifierValidationError(
+        string ns,
+        string className,
+        string keyEnumName
+    )
+    {
+        if (IsValidNamespace(ns) is false)
+            return $"namespace '{ns}' is not a valid C# namespace";
+        if (SyntaxFacts.IsValidIdentifier(className) is false)
+            return $"class name '{className}' is not a valid C# identifier";
+        if (SyntaxFacts.IsValidIdentifier(keyEnumName) is false)
+            return $"key enum name '{keyEnumName}' is not a valid C# identifier";
+        if (string.Equals(keyEnumName, className, StringComparison.Ordinal))
+            return "class name and key enum name cannot be identical";
+        return null;
+    }
+
+    private static bool IsValidNamespace(string ns)
+    {
+        if (string.IsNullOrEmpty(ns))
+            return true;
+        return ns.Split('.')
+            .All(part =>
+                string.IsNullOrEmpty(part) is false && SyntaxFacts.IsValidIdentifier(part)
+            );
+    }
+
+    private static DiagnosticLocationInfo? CreateLocationInfo(Location location)
+    {
+        if (location == Location.None)
+            return null;
+
+        var lineSpan = location.GetLineSpan();
+        if (string.IsNullOrEmpty(lineSpan.Path))
+            return null;
+
+        return new DiagnosticLocationInfo(lineSpan.Path, location.SourceSpan, lineSpan.Span);
+    }
+
+    private static void GenerateForTarget(
+        SourceProductionContext spc,
+        LocalizationTarget target,
+        ImmutableArray<JsonFileSnapshot> jsonFiles,
+        HashSet<string> validatedPrimaryPaths
+    )
+    {
+        var targetLocation = target.Location?.ToLocation() ?? Location.None;
+
+        if (string.IsNullOrEmpty(target.InvalidReason) is false)
+        {
+            spc.ReportDiagnostic(
+                Diagnostic.Create(
+                    DiagInvalidClassDeclaration,
+                    targetLocation,
+                    target.ClassName,
+                    target.InvalidReason
+                )
+            );
+            return;
+        }
+
+        var normalizedTargetSuffix = target.SourceFile.Replace('\\', '/');
+        var matches = new List<JsonFileSnapshot>();
+        foreach (var f in jsonFiles)
+        {
+            var p = f.Path.Replace('\\', '/');
+            if (
+                p.EndsWith("/" + normalizedTargetSuffix, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(p, normalizedTargetSuffix, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(
+                    Path.GetFileName(p),
+                    normalizedTargetSuffix,
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+            {
+                matches.Add(f);
+            }
+        }
+
+        if (matches.Count == 0)
+        {
+            spc.ReportDiagnostic(
+                Diagnostic.Create(
+                    DiagPrimaryFileNotFound,
+                    targetLocation,
+                    target.SourceFile,
+                    target.ClassName
+                )
+            );
+            return;
+        }
+
+        if (matches.Count > 1)
+        {
+            var matchedPaths = string.Join(", ", matches.Select(m => m.Path));
+            spc.ReportDiagnostic(
+                Diagnostic.Create(
+                    DiagAmbiguousPrimaryFile,
+                    targetLocation,
+                    target.SourceFile,
+                    target.ClassName,
+                    matchedPaths
+                )
+            );
+        }
+
+        var primaryFile = matches[0];
+        var primaryFileName = Path.GetFileName(primaryFile.Path);
+        var parsed = MinimalJsonFlattener.Parse(primaryFile.Content);
+        if (parsed.Succeed is false)
+        {
+            var errLoc = CreateJsonLocation(
+                primaryFile.Path,
+                parsed.ErrorSpan,
+                parsed.ErrorLineSpan
+            );
+            spc.ReportDiagnostic(
+                Diagnostic.Create(
+                    DiagInvalidJson,
+                    errLoc,
+                    primaryFileName,
+                    parsed.ErrorMessage ?? "Unknown error"
+                )
+            );
+            return;
+        }
+
+        // 整理主语言所有词条并检验标识符唯一性, 保留名冲突与占位符范围
+        var items = new List<GeneratedItem>(parsed.Entries.Count);
+        var usedIdentifiers = new HashSet<string>(StringComparer.Ordinal);
+        var primaryByRawKey = new Dictionary<string, GeneratedItem>(StringComparer.Ordinal);
+
+        foreach (var entry in parsed.Entries)
+        {
+            var (identifier, formatSuffix) = ToCSharpIdentifier(entry.RawKey);
+            var keyLoc = CreateJsonLocation(primaryFile.Path, entry.KeySpan, entry.KeyLineSpan);
+
+            if (
+                ReservedMemberNames.Contains(formatSuffix)
+                || string.Equals(formatSuffix, target.ClassName, StringComparison.Ordinal)
+                || usedIdentifiers.Add(identifier) is false
+            )
+            {
+                spc.ReportDiagnostic(
+                    Diagnostic.Create(DiagDuplicateIdentifier, keyLoc, entry.RawKey, identifier)
+                );
+                continue;
+            }
+
+            var placeholders = ExtractPlaceholders(entry.Value, out var invalidPlaceholder);
+            if (invalidPlaceholder.HasValue)
+            {
+                var valLoc = CreateJsonLocation(
+                    primaryFile.Path,
+                    entry.ValueSpan,
+                    entry.ValueLineSpan
+                );
+                spc.ReportDiagnostic(
+                    Diagnostic.Create(
+                        DiagInvalidPlaceholder,
+                        valLoc,
+                        entry.RawKey,
+                        primaryFileName,
+                        invalidPlaceholder.Value,
+                        MaxPlaceholderCount - 1
+                    )
+                );
+                continue;
+            }
+
+            var item = new GeneratedItem(
+                entry.RawKey,
+                identifier,
+                formatSuffix,
+                entry.Value,
+                placeholders
+            );
+            items.Add(item);
+            primaryByRawKey[entry.RawKey] = item;
+        }
+
+        // 校验同目录下的附属语言 JSON 文件 (同一主文件只校验一次以避免重复诊断)
+        if (target.ValidateSiblingFiles && validatedPrimaryPaths.Add(primaryFile.Path))
+        {
+            ValidateSiblingFiles(spc, primaryFile.Path, primaryByRawKey, jsonFiles);
+        }
+
+        // 输出强类型 C# 源码
+        var source = EmitCSharpSource(target, items);
+        var hintPrefix = string.IsNullOrEmpty(target.Namespace)
+            ? target.ClassName
+            : $"{target.Namespace}.{target.ClassName}";
+        spc.AddSource($"{hintPrefix}.Localization.g.cs", SourceText.From(source, Encoding.UTF8));
+    }
+
+    private static Location CreateJsonLocation(
+        string filePath,
+        TextSpan span,
+        LinePositionSpan lineSpan
+    )
+    {
+        if (string.IsNullOrEmpty(filePath))
+            return Location.None;
+        return Location.Create(filePath, span, lineSpan);
+    }
+
+    private static void ValidateSiblingFiles(
+        SourceProductionContext spc,
+        string primaryPath,
+        Dictionary<string, GeneratedItem> primaryByRawKey,
+        ImmutableArray<JsonFileSnapshot> allFiles
+    )
+    {
+        var primaryDir = Path.GetDirectoryName(primaryPath) ?? string.Empty;
+        foreach (var file in allFiles)
+        {
+            if (string.Equals(file.Path, primaryPath, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var dir = Path.GetDirectoryName(file.Path) ?? string.Empty;
+            if (string.Equals(dir, primaryDir, StringComparison.OrdinalIgnoreCase) is false)
+                continue;
+
+            var fileName = Path.GetFileName(file.Path);
+            var siblingParsed = MinimalJsonFlattener.Parse(file.Content);
+            if (siblingParsed.Succeed is false)
+            {
+                var errLoc = CreateJsonLocation(
+                    file.Path,
+                    siblingParsed.ErrorSpan,
+                    siblingParsed.ErrorLineSpan
+                );
+                spc.ReportDiagnostic(
+                    Diagnostic.Create(
+                        DiagInvalidJson,
+                        errLoc,
+                        fileName,
+                        siblingParsed.ErrorMessage ?? "Unknown error"
+                    )
+                );
+                continue;
+            }
+
+            var siblingMap = new Dictionary<string, MinimalJsonFlattener.JsonEntry>(
+                StringComparer.Ordinal
+            );
+            foreach (var e in siblingParsed.Entries)
+                siblingMap[e.RawKey] = e;
+
+            var fileStartLoc = CreateJsonLocation(
+                file.Path,
+                default,
+                new LinePositionSpan(new LinePosition(0, 0), new LinePosition(0, 0))
+            );
+
+            // 检查缺失键和占位符一致性
+            foreach (var kv in primaryByRawKey)
+            {
+                if (siblingMap.TryGetValue(kv.Key, out var siblingEntry) is false)
+                {
+                    spc.ReportDiagnostic(
+                        Diagnostic.Create(DiagMissingTranslationKey, fileStartLoc, kv.Key, fileName)
+                    );
+                    continue;
+                }
+
+                var valLoc = CreateJsonLocation(
+                    file.Path,
+                    siblingEntry.ValueSpan,
+                    siblingEntry.ValueLineSpan
+                );
+                var siblingPlaceholders = ExtractPlaceholders(
+                    siblingEntry.Value,
+                    out var invalidSiblingPlaceholder
+                );
+                if (invalidSiblingPlaceholder.HasValue)
+                {
+                    spc.ReportDiagnostic(
+                        Diagnostic.Create(
+                            DiagInvalidPlaceholder,
+                            valLoc,
+                            kv.Key,
+                            fileName,
+                            invalidSiblingPlaceholder.Value,
+                            MaxPlaceholderCount - 1
+                        )
+                    );
+                    continue;
+                }
+
+                if (kv.Value.Placeholders.SequenceEqual(siblingPlaceholders) is false)
+                {
+                    spc.ReportDiagnostic(
+                        Diagnostic.Create(
+                            DiagPlaceholderMismatch,
+                            valLoc,
+                            kv.Key,
+                            fileName,
+                            string.Join(", ", siblingPlaceholders),
+                            string.Join(", ", kv.Value.Placeholders)
+                        )
+                    );
+                }
+            }
+
+            // 检查孤儿/废弃键
+            foreach (var kv in siblingMap)
+            {
+                if (primaryByRawKey.ContainsKey(kv.Key) is false)
+                {
+                    var keyLoc = CreateJsonLocation(
+                        file.Path,
+                        kv.Value.KeySpan,
+                        kv.Value.KeyLineSpan
+                    );
+                    spc.ReportDiagnostic(
+                        Diagnostic.Create(DiagOrphanTranslationKey, keyLoc, kv.Key, fileName)
+                    );
+                }
+            }
+        }
+    }
+
+    private static string EmitCSharpSource(LocalizationTarget target, List<GeneratedItem> items) =>
+        LocalizationSourceWriter.Write(target, items);
+
+    internal static List<int> ExtractPlaceholders(string template, out int? invalidIndex)
+    {
+        invalidIndex = null;
+        var indexes = new SortedSet<int>();
+        if (string.IsNullOrEmpty(template))
+            return [];
+
+        var i = 0;
+        while (i < template.Length)
+        {
+            if (template[i] == '{')
+            {
+                if (i + 1 < template.Length && template[i + 1] == '{')
+                {
+                    i += 2;
+                    continue;
+                }
+
+                var start = i + 1;
+                var pos = start;
+                if (pos < template.Length && template[pos] == '-')
+                    pos++;
+                var digitStart = pos;
+                while (pos < template.Length && char.IsDigit(template[pos]))
+                    pos++;
+
+                if (
+                    pos > digitStart
+                    && pos < template.Length
+                    && (template[pos] == '}' || template[pos] == ':' || template[pos] == ',')
+                )
+                {
+                    var token = template.Substring(start, pos - start);
+                    if (
+                        int.TryParse(
+                            token,
+                            NumberStyles.Integer,
+                            CultureInfo.InvariantCulture,
+                            out var idx
+                        )
+                    )
+                    {
+                        if (idx < 0 || idx >= MaxPlaceholderCount)
+                        {
+                            invalidIndex = idx;
+                            return [];
+                        }
+                        indexes.Add(idx);
+                    }
+                    else
+                    {
+                        // 溢出 int 范围的大整数占位符
+                        invalidIndex = MaxPlaceholderCount;
+                        return [];
+                    }
+
+                    var isPlural = false;
+                    if (template[pos] == ',')
+                    {
+                        var pluralStart = pos + 1;
+                        while (
+                            pluralStart < template.Length
+                            && char.IsWhiteSpace(template[pluralStart])
+                        )
+                            pluralStart++;
+                        var pluralEnd = pluralStart;
+                        while (pluralEnd < template.Length && char.IsLetter(template[pluralEnd]))
+                            pluralEnd++;
+                        isPlural = string.Equals(
+                            template.Substring(pluralStart, pluralEnd - pluralStart),
+                            "plural",
+                            StringComparison.OrdinalIgnoreCase
+                        );
+                    }
+
+                    if (isPlural is false)
+                    {
+                        var placeholderEnd = pos;
+                        while (placeholderEnd < template.Length && template[placeholderEnd] != '}')
+                            placeholderEnd++;
+
+                        if (placeholderEnd >= template.Length)
+                        {
+                            invalidIndex = MaxPlaceholderCount;
+                            return [];
+                        }
+                    }
+                }
+                else if (pos > digitStart && pos >= template.Length)
+                {
+                    invalidIndex = MaxPlaceholderCount;
+                    return [];
+                }
+            }
+            else if (template[i] == '}' && i + 1 < template.Length && template[i + 1] == '}')
+            {
+                i += 2;
+                continue;
+            }
+            i++;
+        }
+
+        return indexes.ToList();
+    }
+
+    private static (string Identifier, string FormatSuffix) ToCSharpIdentifier(string rawKey)
+    {
+        var sb = new StringBuilder(rawKey.Length);
+        for (var i = 0; i < rawKey.Length; i++)
+        {
+            var ch = rawKey[i];
+            if (i == 0)
+            {
+                if (SyntaxFacts.IsIdentifierStartCharacter(ch))
+                    sb.Append(ch);
+                else
+                    sb.Append('_');
+            }
+            else if (SyntaxFacts.IsIdentifierPartCharacter(ch))
+                sb.Append(ch);
+            else
+                sb.Append('_');
+        }
+        if (sb.Length == 0 || char.IsDigit(sb[0]))
+            sb.Insert(0, '_');
+
+        var candidate = sb.ToString();
+        if (SyntaxFacts.GetKeywordKind(candidate) != SyntaxKind.None)
+            return ("@" + candidate, candidate);
+        return (candidate, candidate);
+    }
+
+    private readonly struct LocalizationClassOptions
+    {
+        public const string SourceFile = "SourceFile";
+
+        public const string DefaultSourceFile = "en.json";
+
+        public const string Scope = "Scope";
+        public const string KeyEnumName = "KeyEnumName";
+        public const string ValidateSiblingFiles = "ValidateSiblingFiles";
+    }
+
+    private readonly struct EquatableArray<T> : IEquatable<EquatableArray<T>>
+        where T : IEquatable<T>
+    {
+        private readonly ImmutableArray<T> _array;
+
+        public int Length => _array.IsDefault ? 0 : _array.Length;
+
+        public EquatableArray(ImmutableArray<T> array)
+        {
+            _array = array;
+        }
+
+        public ImmutableArray<T> AsImmutableArray() =>
+            _array.IsDefault ? ImmutableArray<T>.Empty : _array;
+
+        public ImmutableArray<T>.Enumerator GetEnumerator() => AsImmutableArray().GetEnumerator();
+
+        public bool Equals(EquatableArray<T> other)
+        {
+            var left = AsImmutableArray();
+            var right = other.AsImmutableArray();
+            if (left.Length != right.Length)
+                return false;
+
+            for (var i = 0; i < left.Length; i++)
+            {
+                if (left[i].Equals(right[i]) is false)
+                    return false;
+            }
+            return true;
+        }
+
+        public override bool Equals(object? obj) => obj is EquatableArray<T> other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var arr = AsImmutableArray();
+            unchecked
+            {
+                var hash = 17;
+                foreach (var item in arr)
+                    hash = (hash * 31) + (item is null ? 0 : item.GetHashCode());
+                return hash;
+            }
+        }
+    }
+
+    internal sealed class DiagnosticLocationInfo : IEquatable<DiagnosticLocationInfo>
+    {
+        public string FilePath { get; }
+        public TextSpan TextSpan { get; }
+        public LinePositionSpan LineSpan { get; }
+
+        public DiagnosticLocationInfo(string filePath, TextSpan textSpan, LinePositionSpan lineSpan)
+        {
+            FilePath = filePath;
+            TextSpan = textSpan;
+            LineSpan = lineSpan;
+        }
+
+        public Location ToLocation() => Location.Create(FilePath, TextSpan, LineSpan);
+
+        public bool Equals(DiagnosticLocationInfo? other)
+        {
+            if (other is null)
+                return false;
+            if (ReferenceEquals(this, other))
+                return true;
+
+            return string.Equals(FilePath, other.FilePath, StringComparison.Ordinal)
+                && TextSpan.Equals(other.TextSpan)
+                && LineSpan.Equals(other.LineSpan);
+        }
+
+        public override bool Equals(object? obj) =>
+            obj is DiagnosticLocationInfo other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var hash = StringComparer.Ordinal.GetHashCode(FilePath);
+                hash = (hash * 397) ^ TextSpan.GetHashCode();
+                hash = (hash * 397) ^ LineSpan.GetHashCode();
+                return hash;
+            }
+        }
+    }
+
+    internal sealed class LocalizationTarget : IEquatable<LocalizationTarget>
+    {
+        public string Namespace { get; }
+        public string ClassName { get; }
+        public string Accessibility { get; }
+        public string SourceFile { get; }
+        public string Scope { get; }
+        public string KeyEnumName { get; }
+        public bool ValidateSiblingFiles { get; }
+        public DiagnosticLocationInfo? Location { get; }
+        public string? InvalidReason { get; }
+
+        public LocalizationTarget(
+            string ns,
+            string className,
+            string accessibility,
+            string sourceFile,
+            string scope,
+            string keyEnumName,
+            bool validateSiblingFiles,
+            DiagnosticLocationInfo? location,
+            string? invalidReason
+        )
+        {
+            Namespace = ns;
+            ClassName = className;
+            Accessibility = accessibility;
+            SourceFile = sourceFile;
+            Scope = scope;
+            KeyEnumName = keyEnumName;
+            ValidateSiblingFiles = validateSiblingFiles;
+            Location = location;
+            InvalidReason = invalidReason;
+        }
+
+        public bool Equals(LocalizationTarget? other)
+        {
+            if (other is null)
+                return false;
+            if (ReferenceEquals(this, other))
+                return true;
+
+            return string.Equals(Namespace, other.Namespace, StringComparison.Ordinal)
+                && string.Equals(ClassName, other.ClassName, StringComparison.Ordinal)
+                && string.Equals(Accessibility, other.Accessibility, StringComparison.Ordinal)
+                && string.Equals(SourceFile, other.SourceFile, StringComparison.Ordinal)
+                && string.Equals(Scope, other.Scope, StringComparison.Ordinal)
+                && string.Equals(KeyEnumName, other.KeyEnumName, StringComparison.Ordinal)
+                && ValidateSiblingFiles == other.ValidateSiblingFiles
+                && Equals(Location, other.Location)
+                && string.Equals(InvalidReason, other.InvalidReason, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) =>
+            obj is LocalizationTarget other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var hash = StringComparer.Ordinal.GetHashCode(Namespace);
+                hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(ClassName);
+                hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(Accessibility);
+                hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(SourceFile);
+                hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(Scope);
+                hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(KeyEnumName);
+                hash = (hash * 397) ^ ValidateSiblingFiles.GetHashCode();
+                hash = (hash * 397) ^ (Location is null ? 0 : Location.GetHashCode());
+                hash =
+                    (hash * 397)
+                    ^ (
+                        InvalidReason is null
+                            ? 0
+                            : StringComparer.Ordinal.GetHashCode(InvalidReason)
+                    );
+                return hash;
+            }
+        }
+    }
+
+    private sealed class JsonFileSnapshot : IEquatable<JsonFileSnapshot>
+    {
+        public string Path { get; }
+        public string Content { get; }
+
+        public JsonFileSnapshot(string path, string content)
+        {
+            Path = path;
+            Content = content;
+        }
+
+        public bool Equals(JsonFileSnapshot? other)
+        {
+            if (other is null)
+                return false;
+            if (ReferenceEquals(this, other))
+                return true;
+
+            return string.Equals(Path, other.Path, StringComparison.Ordinal)
+                && string.Equals(Content, other.Content, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is JsonFileSnapshot other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var hash = StringComparer.Ordinal.GetHashCode(Path);
+                hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(Content);
+                return hash;
+            }
+        }
+    }
+
+    internal sealed class GeneratedItem
+    {
+        public string RawKey { get; }
+        public string Identifier { get; }
+        public string FormatSuffix { get; }
+        public string DefaultValue { get; }
+        public List<int> Placeholders { get; }
+
+        public GeneratedItem(
+            string rawKey,
+            string identifier,
+            string formatSuffix,
+            string defaultValue,
+            List<int> placeholders
+        )
+        {
+            RawKey = rawKey;
+            Identifier = identifier;
+            FormatSuffix = formatSuffix;
+            DefaultValue = defaultValue;
+            Placeholders = placeholders;
+        }
+    }
+}

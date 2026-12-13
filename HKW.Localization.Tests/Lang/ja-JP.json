@@ -1,0 +1,19 @@
+{
+  "$meta": {
+    "code": "ja-JP",
+    "nativeName": "日本語",
+    "englishName": "Japanese",
+    "isRtl": false
+  },
+  "Common": {
+    "Save": "保存",
+    "Cancel": "キャンセル",
+    "FoundItems": "{0} 件見つかりました",
+    "Summary": "成功 {0} / 失敗 {1}",
+    "FilePlural": "{0, plural, =0{ファイルなし} other{{0} 件のファイル}}"
+  },
+  "Nav": {
+    "Home": "ホーム",
+    "Settings": "設定"
+  }
+}

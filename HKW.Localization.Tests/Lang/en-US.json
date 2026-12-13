@@ -1,0 +1,19 @@
+{
+  "$meta": {
+    "code": "en-US",
+    "nativeName": "English",
+    "englishName": "English (US)",
+    "isRtl": false
+  },
+  "Common": {
+    "Save": "Save",
+    "Cancel": "Cancel",
+    "FoundItems": "Found {0} items",
+    "Summary": "Succeeded {0} / Failed {1}",
+    "FilePlural": "{0, plural, =0{No files} one{1 file} other{{0} files}}"
+  },
+  "Nav": {
+    "Home": "Home",
+    "Settings": "Settings"
+  }
+}

@@ -1,0 +1,22 @@
+<Project>
+  <!-- 自动将主语言或约定目录中的 JSON 语言文件加入 AdditionalFiles 与 EmbeddedResource (先 Remove 再 Include 以防与用户手动声明重复) -->
+  <PropertyGroup Condition="'$(HkwLocalizationDirectory)' != ''">
+    <_HkwLocalizationAbsoluteDirectory>$(MSBuildProjectDirectory)\$(HkwLocalizationDirectory)</_HkwLocalizationAbsoluteDirectory>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(HkwLocalizationAutoInclude)' != 'false' and '$(_HkwLocalizationAbsoluteDirectory)' != '' and Exists('$(_HkwLocalizationAbsoluteDirectory)')">
+    <AdditionalFiles Remove="$(_HkwLocalizationAbsoluteDirectory)\*.json" />
+    <AdditionalFiles Include="$(_HkwLocalizationAbsoluteDirectory)\*.json" />
+    <EmbeddedResource Remove="$(_HkwLocalizationAbsoluteDirectory)\*.json" />
+    <EmbeddedResource Include="$(_HkwLocalizationAbsoluteDirectory)\*.json" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <CompilerVisibleProperty Include="HkwLocalizationPrimaryFile" />
+    <CompilerVisibleProperty Include="HkwLocalizationNamespace" />
+    <CompilerVisibleProperty Include="HkwLocalizationScope" />
+    <CompilerVisibleProperty Include="HkwLocalizationClassName" />
+    <CompilerVisibleProperty Include="HkwLocalizationKeyEnumName" />
+    <CompilerVisibleProperty Include="HkwLocalizationValidateSiblings" />
+  </ItemGroup>
+</Project>
