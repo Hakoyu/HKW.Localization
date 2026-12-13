@@ -1,163 +1,7 @@
-using System.Reflection;
 using System.Text;
 using HKW.Localization.Internal;
 
 namespace HKW.Localization.Providers;
-
-/// <summary>
-/// 从程序集内嵌资源 (*.json) 加载语言包的数据源
-/// </summary>
-public sealed class EmbeddedJsonLocalizationProvider
-    : ILocalizationProvider,
-        ILocalizationErrorSource
-{
-    private readonly Assembly _assembly;
-    private readonly string? _resourcePrefix;
-    private readonly Dictionary<string, ParsedLanguagePack> _packs = new(
-        StringComparer.OrdinalIgnoreCase
-    );
-    private bool _initialized;
-#if NET10_0_OR_GREATER
-    private readonly Lock _lock = new();
-#else
-    private readonly object _lock = new();
-#endif
-    private Action<LocalizationErrorEventArgs>? _errorReporter;
-
-    /// <summary>
-    /// 所属模块作用域名称
-    /// </summary>
-    public string Scope { get; }
-
-    /// <summary>
-    /// 覆盖优先级
-    /// </summary>
-    public int Priority { get; }
-
-    /// <summary>
-    /// 创建内嵌 JSON 资源数据源 (当程序集包含非本地化 JSON 资源时, 强烈建议指定 resourcePrefix 如 ".Lang.")
-    /// </summary>
-    /// <param name="assembly">包含内嵌 JSON 资源的程序集</param>
-    /// <param name="scope">所属作用域名称</param>
-    /// <param name="resourcePrefix">可选资源名称过滤片段 (如 ".Lang.")</param>
-    /// <param name="priority">优先级 (默认 0)</param>
-    public EmbeddedJsonLocalizationProvider(
-        Assembly assembly,
-        string scope,
-        string? resourcePrefix = null,
-        int priority = 0
-    )
-    {
-        _assembly = assembly ?? throw new ArgumentNullException(nameof(assembly));
-        Scope = string.IsNullOrWhiteSpace(scope)
-            ? throw new ArgumentException("Scope cannot be null or whitespace.", nameof(scope))
-            : scope.Trim();
-        _resourcePrefix = resourcePrefix;
-        Priority = priority;
-    }
-
-    /// <summary>
-    /// 设置加载错误上报回调
-    /// </summary>
-    public void SetErrorReporter(Action<LocalizationErrorEventArgs>? reporter)
-    {
-        Volatile.Write(ref _errorReporter, reporter);
-    }
-
-    /// <summary>
-    /// 枚举此内嵌资源数据源支持的全部语言元信息
-    /// </summary>
-    public IReadOnlyCollection<LanguageMetadata> DiscoverLanguages()
-    {
-        EnsureLoaded();
-        lock (_lock)
-        {
-            return _packs.Values.Select(p => p.Metadata).ToArray();
-        }
-    }
-
-    /// <summary>
-    /// 加载指定文化代码的展平键值表, 若不存在则返回 null
-    /// </summary>
-    public IReadOnlyDictionary<string, string>? LoadTable(string cultureCode)
-    {
-        EnsureLoaded();
-        lock (_lock)
-        {
-            return _packs.TryGetValue(cultureCode, out var pack) ? pack.Entries : null;
-        }
-    }
-
-    private void EnsureLoaded()
-    {
-        if (Volatile.Read(ref _initialized))
-            return;
-
-        lock (_lock)
-        {
-            if (_initialized)
-                return;
-
-            foreach (var resName in _assembly.GetManifestResourceNames())
-            {
-                if (resName.EndsWith(".json", StringComparison.OrdinalIgnoreCase) is false)
-                    continue;
-                if (
-                    string.IsNullOrEmpty(_resourcePrefix) is false
-                    && resName.IndexOf(_resourcePrefix!, StringComparison.OrdinalIgnoreCase) < 0
-                )
-                    continue;
-
-                try
-                {
-                    using var stream = _assembly.GetManifestResourceStream(resName);
-                    if (stream is null)
-                        continue;
-                    using var reader = new StreamReader(stream);
-                    var content = reader.ReadToEnd();
-                    var fallbackCode = ExtractCultureCodeFromResourceName(resName);
-                    var pack = JsonLanguageParser.Parse(content, fallbackCode, isExternal: false);
-                    if (_packs.ContainsKey(pack.Metadata.CultureCode))
-                    {
-                        Volatile
-                            .Read(ref _errorReporter)
-                            ?.Invoke(
-                                new LocalizationErrorEventArgs(
-                                    Scope,
-                                    resName,
-                                    $"Duplicate embedded localization culture '{pack.Metadata.CultureCode}' from '{resName}' overwrote a previous resource. Specify resourcePrefix to disambiguate."
-                                )
-                            );
-                    }
-                    _packs[pack.Metadata.CultureCode] = pack;
-                }
-                catch (Exception ex)
-                {
-                    Volatile
-                        .Read(ref _errorReporter)
-                        ?.Invoke(
-                            new LocalizationErrorEventArgs(
-                                Scope,
-                                resName,
-                                $"Failed to load embedded localization resource '{resName}': {ex.Message}",
-                                ex
-                            )
-                        );
-                }
-            }
-
-            Volatile.Write(ref _initialized, true);
-        }
-    }
-
-    private static string ExtractCultureCodeFromResourceName(string resourceName)
-    {
-        // 示例: MyApp.Assets.Lang.zh-Hans.json -> zh-Hans
-        var withoutExt = resourceName.Substring(0, resourceName.Length - ".json".Length);
-        var lastDot = withoutExt.LastIndexOf('.');
-        return lastDot >= 0 ? withoutExt.Substring(lastDot + 1) : withoutExt;
-    }
-}
 
 /// <summary>
 /// 从磁盘目录 (*.json) 加载外部/社区语言包的数据源 (内置内存缓存与尾沿防抖 FileSystemWatcher 实时热重载)
@@ -311,13 +155,29 @@ public sealed class FileSystemJsonLocalizationProvider
         if (Directory.Exists(_directoryPath) is false)
             return packs;
 
-        foreach (var file in Directory.EnumerateFiles(_directoryPath, "*.json"))
+        var files = Directory
+            .EnumerateFiles(_directoryPath, "*.json")
+            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var file in files)
         {
             try
             {
                 var content = ReadAllTextWithRetry(file);
                 var fallbackCode = Path.GetFileNameWithoutExtension(file);
                 var pack = JsonLanguageParser.Parse(content, fallbackCode, isExternal: true);
+                if (packs.ContainsKey(pack.Metadata.CultureCode))
+                {
+                    Volatile
+                        .Read(ref _errorReporter)
+                        ?.Invoke(
+                            new LocalizationErrorEventArgs(
+                                Scope,
+                                file,
+                                $"Duplicate filesystem localization culture '{pack.Metadata.CultureCode}' from '{file}' overwrote a previous file."
+                            )
+                        );
+                }
                 packs[pack.Metadata.CultureCode] = pack;
             }
             catch (Exception ex)
@@ -604,114 +464,5 @@ public sealed class FileSystemJsonLocalizationProvider
 
         if (shouldDisposeEvent)
             _callbacksIdle.Dispose();
-    }
-}
-
-/// <summary>
-/// 内存字典本地化数据源 (适用于测试, 插件动态注册或运行时覆盖; 注册后修改字典需调用 Scope.Reload() 或 Manager.ReloadAllScopes() 生效)
-/// </summary>
-public sealed class MemoryLocalizationProvider : ILocalizationProvider
-{
-    private readonly Dictionary<
-        string,
-        (LanguageMetadata Meta, Dictionary<string, string> Table)
-    > _tables = new(StringComparer.OrdinalIgnoreCase);
-#if NET10_0_OR_GREATER
-    private readonly Lock _lock = new();
-#else
-    private readonly object _lock = new();
-#endif
-
-    /// <summary>
-    /// 所属模块作用域名称
-    /// </summary>
-    public string Scope { get; }
-
-    /// <summary>
-    /// 覆盖优先级
-    /// </summary>
-    public int Priority { get; }
-
-    /// <summary>
-    /// 创建内存字典数据源
-    /// </summary>
-    /// <param name="scope">所属作用域名称</param>
-    /// <param name="priority">优先级 (默认 50)</param>
-    public MemoryLocalizationProvider(string scope, int priority = 50)
-    {
-        Scope = string.IsNullOrWhiteSpace(scope)
-            ? throw new ArgumentException("Scope cannot be null or whitespace.", nameof(scope))
-            : scope.Trim();
-        Priority = priority;
-    }
-
-    /// <summary>
-    /// 添加或更新一种语言的内存翻译表
-    /// </summary>
-    /// <param name="metadata">语言元信息</param>
-    /// <param name="entries">展平后的键值翻译字典</param>
-    public MemoryLocalizationProvider AddLanguage(
-        LanguageMetadata metadata,
-        IReadOnlyDictionary<string, string> entries
-    )
-    {
-        if (metadata is null)
-            throw new ArgumentNullException(nameof(metadata));
-        if (entries is null)
-            throw new ArgumentNullException(nameof(entries));
-
-        lock (_lock)
-        {
-            var copy = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var kv in entries)
-                copy[kv.Key] = kv.Value;
-            _tables[metadata.CultureCode] = (metadata, copy);
-        }
-        return this;
-    }
-
-    /// <summary>
-    /// 移除指定文化代码的内存翻译表
-    /// </summary>
-    /// <param name="cultureCode">区域文化代码</param>
-    /// <returns>若成功移除返回 true, 否则返回 false</returns>
-    public bool RemoveLanguage(string cultureCode)
-    {
-        if (string.IsNullOrWhiteSpace(cultureCode))
-            return false;
-
-        lock (_lock)
-            return _tables.Remove(cultureCode.Trim());
-    }
-
-    /// <summary>
-    /// 清空此内存数据源中的全部语言表
-    /// </summary>
-    public void Clear()
-    {
-        lock (_lock)
-            _tables.Clear();
-    }
-
-    /// <summary>
-    /// 枚举此内存数据源支持的全部语言元信息
-    /// </summary>
-    public IReadOnlyCollection<LanguageMetadata> DiscoverLanguages()
-    {
-        lock (_lock)
-        {
-            return _tables.Values.Select(x => x.Meta).ToArray();
-        }
-    }
-
-    /// <summary>
-    /// 加载指定文化代码的展平键值表, 若不存在则返回 null
-    /// </summary>
-    public IReadOnlyDictionary<string, string>? LoadTable(string cultureCode)
-    {
-        lock (_lock)
-        {
-            return _tables.TryGetValue(cultureCode, out var pair) ? pair.Table : null;
-        }
     }
 }

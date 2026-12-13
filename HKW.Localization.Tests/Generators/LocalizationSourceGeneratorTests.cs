@@ -720,6 +720,98 @@ public class LocalizationSourceGeneratorTests
         Assert.AreEqual(1, result.Diagnostics.Count(d => d.Id == "HKWLOC001"));
     }
 
+    [TestMethod]
+    public void Generator_PrivateFieldReservedNamesAndDuplicatePartialAttribute_ShouldReportDiagnosticsAndCompile()
+    {
+        const string reservedSource = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class FieldReservedLang;
+            """;
+        const string reservedJson = """
+            {
+              "_scope": "scope",
+              "_canDispose": "dispose",
+              "_cultureChangedHandler": "handler",
+              "_allPropertiesChangedEventArgs": "args",
+              "Safe": "OK"
+            }
+            """;
+
+        var compilation = CreateCompilation(reservedSource);
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            generators: [new LocalizationSourceGenerator().AsSourceGenerator()],
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", reservedJson)]
+        );
+        driver = driver.RunGeneratorsAndUpdateCompilation(
+            compilation,
+            out var outputCompilation,
+            out var genDiagnostics
+        );
+
+        Assert.AreEqual(4, genDiagnostics.Count(d => d.Id == "HKWLOC002"));
+        var compileErrors = outputCompilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.IsEmpty(
+            compileErrors,
+            string.Join(Environment.NewLine, compileErrors.Select(e => e.ToString()))
+        );
+
+        const string duplicatePartialSource = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class DupPartialLang { }
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class DupPartialLang { }
+            """;
+
+        var dupResult = RunGenerator(
+            duplicatePartialSource,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", """{ "Ok": "OK" }""")]
+        );
+        var dupDiag = dupResult.Diagnostics.SingleOrDefault(d => d.Id == "HKWLOC007");
+        Assert.IsNotNull(dupDiag);
+        StringAssert.Contains(dupDiag.GetMessage(), "duplicate [LocalizationClass] declaration");
+        Assert.HasCount(1, dupResult.GeneratedTrees);
+    }
+
+    [TestMethod]
+    public void Generator_StrictPluralSelectorsMissingOtherAndNestedEscapedBraces_ShouldValidate()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class StrictPluralLang;
+            """;
+        const string json = """
+            {
+              "MissingOther": "{0, plural, =0{none} one{1 item}}",
+              "InvalidSelector": "{0, plural, bogus{bad} other{ok}}",
+              "InvalidExactSelector": "{0, plural, =abc{bad} other{ok}}",
+              "NestedEscapedValid": "{0, plural, other{{1, plural, one{{{{1}}}} other{{{lit}} #}}}}",
+              "NestedEscapedBroken": "{0, plural, other{{1, plural, other{{{unclosed}}}}}"
+            }
+            """;
+
+        var result = RunGenerator(
+            sourceCode,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+        );
+
+        Assert.AreEqual(4, result.Diagnostics.Count(d => d.Id == "HKWLOC008"));
+        var generated = result.GeneratedTrees[0].GetText().ToString();
+        Assert.IsTrue(generated.Contains("Format_NestedEscapedValid(object? arg0, object? arg1)"));
+        Assert.IsFalse(generated.Contains("MissingOther"));
+        Assert.IsFalse(generated.Contains("InvalidSelector"));
+        Assert.IsFalse(generated.Contains("InvalidExactSelector"));
+        Assert.IsFalse(generated.Contains("NestedEscapedBroken"));
+    }
+
     private static CSharpCompilation CreateCompilation(string sourceCode)
     {
         var syntaxTree = CSharpSyntaxTree.ParseText(sourceCode, path: @"C:\fake\Demo.cs");

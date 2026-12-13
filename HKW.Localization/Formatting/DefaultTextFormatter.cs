@@ -51,7 +51,12 @@ public sealed class DefaultTextFormatter : ITextFormatter
         }
 
         var safeArgs = args ?? [];
-        if (safeArgs.Length == 0)
+        var hasPluralKeyword =
+            template.IndexOf('{') >= 0
+            && template.IndexOf(',') >= 0
+            && template.IndexOf("plural", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        if (safeArgs.Length == 0 && hasPluralKeyword is false)
         {
             if (template.IndexOf('{') < 0 && template.IndexOf('}') < 0)
             {
@@ -74,12 +79,9 @@ public sealed class DefaultTextFormatter : ITextFormatter
 
         try
         {
-            var processed =
-                template.IndexOf('{') >= 0
-                && template.IndexOf(',') >= 0
-                && template.IndexOf("plural", StringComparison.OrdinalIgnoreCase) >= 0
-                    ? ExpandPluralBlocks(template, culture, safeArgs, depth: 0)
-                    : template;
+            var processed = hasPluralKeyword
+                ? ExpandPluralBlocks(template, culture, safeArgs, depth: 0)
+                : template;
 
             formatted = string.Format(culture, processed, safeArgs);
             return true;
@@ -121,7 +123,8 @@ public sealed class DefaultTextFormatter : ITextFormatter
                         i,
                         out var argIndex,
                         out var cases,
-                        out var endIdx
+                        out var endIdx,
+                        out var pluralError
                     )
                 )
                 {
@@ -130,7 +133,7 @@ public sealed class DefaultTextFormatter : ITextFormatter
                         argIndex >= 0 && argIndex < args.Length ? args[argIndex] : null,
                         culture
                     );
-                    var expanded = ReplaceHashPlaceholder(selected, argIndex);
+                    var expanded = ReplaceHashPlaceholder(selected, argIndex, depth);
                     if (
                         expanded.IndexOf('{') >= 0
                         && expanded.IndexOf(',') >= 0
@@ -141,6 +144,9 @@ public sealed class DefaultTextFormatter : ITextFormatter
                     i = endIdx + 1;
                     continue;
                 }
+
+                if (pluralError is not null)
+                    throw new FormatException(pluralError);
             }
             else if (template[i] == '}' && i + 1 < template.Length && template[i + 1] == '}')
             {
@@ -156,43 +162,39 @@ public sealed class DefaultTextFormatter : ITextFormatter
         return sb.ToString();
     }
 
-    private static string ReplaceHashPlaceholder(string body, int argIndex)
+    private static string ReplaceHashPlaceholder(string body, int argIndex, int depth)
     {
         if (body.IndexOf('#') < 0)
             return body;
 
         var replacement = "{" + argIndex.ToString(CultureInfo.InvariantCulture) + "}";
         var sb = new StringBuilder(body.Length + 8);
-        var depth = 0;
         var i = 0;
 
         while (i < body.Length)
         {
             var ch = body[i];
 
-            if (depth == 0)
+            // 支持 \# 与 ICU '#' 字面转义, 避免破坏字面 # 字符
+            if (ch == '\\' && i + 1 < body.Length && body[i + 1] == '#')
             {
-                // 支持 \# 与 ICU '#' 字面转义, 避免破坏字面 # 字符
-                if (ch == '\\' && i + 1 < body.Length && body[i + 1] == '#')
-                {
-                    sb.Append('#');
-                    i += 2;
-                    continue;
-                }
+                sb.Append('#');
+                i += 2;
+                continue;
+            }
 
-                if (ch == '\'' && i + 2 < body.Length && body[i + 1] == '#' && body[i + 2] == '\'')
-                {
-                    sb.Append('#');
-                    i += 3;
-                    continue;
-                }
+            if (ch == '\'' && i + 2 < body.Length && body[i + 1] == '#' && body[i + 2] == '\'')
+            {
+                sb.Append('#');
+                i += 3;
+                continue;
+            }
 
-                if (ch == '#')
-                {
-                    sb.Append(replacement);
-                    i++;
-                    continue;
-                }
+            if (ch == '#')
+            {
+                sb.Append(replacement);
+                i++;
+                continue;
             }
 
             if (ch == '{')
@@ -203,31 +205,36 @@ public sealed class DefaultTextFormatter : ITextFormatter
                     i += 2;
                     continue;
                 }
-                depth++;
+
+                // 遇到内层复数块时完整原样保留, 避免把内层的 # 替换成外层参数索引
+                if (TryParsePluralBlock(body, i, out _, out _, out var nestedEnd, out _, depth + 1))
+                {
+                    sb.Append(body, i, nestedEnd - i + 1);
+                    i = nestedEnd + 1;
+                    continue;
+                }
+
+                // 普通内层占位符 (如 {0:#.##}) 原样保留至闭合 '}'
+                var closeIdx = i + 1;
+                while (closeIdx < body.Length && body[closeIdx] != '}' && body[closeIdx] != '{')
+                    closeIdx++;
+
+                if (closeIdx < body.Length && body[closeIdx] == '}')
+                {
+                    sb.Append(body, i, closeIdx - i + 1);
+                    i = closeIdx + 1;
+                    continue;
+                }
+
                 sb.Append(ch);
                 i++;
                 continue;
             }
 
-            if (ch == '}')
+            if (ch == '}' && i + 1 < body.Length && body[i + 1] == '}')
             {
-                if (depth > 0)
-                {
-                    depth--;
-                    sb.Append(ch);
-                    i++;
-                    continue;
-                }
-
-                if (i + 1 < body.Length && body[i + 1] == '}')
-                {
-                    sb.Append("}}");
-                    i += 2;
-                    continue;
-                }
-
-                sb.Append(ch);
-                i++;
+                sb.Append("}}");
+                i += 2;
                 continue;
             }
 
@@ -243,23 +250,28 @@ public sealed class DefaultTextFormatter : ITextFormatter
         int startBrace,
         out int argIndex,
         out List<(string Selector, string Body)> cases,
-        out int closingBrace
+        out int closingBrace,
+        out string? error,
+        int depth = 0
     )
     {
         argIndex = -1;
         cases = [];
         closingBrace = -1;
+        error = null;
+
+        if (depth > MaxPluralDepth)
+        {
+            error = $"Maximum plural nesting depth ({MaxPluralDepth}) exceeded.";
+            return false;
+        }
 
         var comma1 = FindCommaBeforeCloseBrace(text, startBrace + 1);
         if (comma1 < 0)
             return false;
 
         var idxToken = text.Substring(startBrace + 1, comma1 - startBrace - 1).Trim();
-        if (
-            int.TryParse(idxToken, NumberStyles.Integer, CultureInfo.InvariantCulture, out argIndex)
-                is false
-            || argIndex < 0
-        )
+        if (string.IsNullOrEmpty(idxToken))
             return false;
 
         var comma2 = FindCommaBeforeCloseBrace(text, comma1 + 1);
@@ -270,7 +282,18 @@ public sealed class DefaultTextFormatter : ITextFormatter
         if (string.Equals(kindToken, "plural", StringComparison.OrdinalIgnoreCase) is false)
             return false;
 
+        if (
+            int.TryParse(idxToken, NumberStyles.Integer, CultureInfo.InvariantCulture, out argIndex)
+                is false
+            || argIndex < 0
+        )
+        {
+            error = $"Invalid plural argument index '{idxToken}'.";
+            return false;
+        }
+
         var pos = comma2 + 1;
+        var hasOtherCase = false;
         while (pos < text.Length)
         {
             while (pos < text.Length && char.IsWhiteSpace(text[pos]))
@@ -278,8 +301,19 @@ public sealed class DefaultTextFormatter : ITextFormatter
 
             if (pos < text.Length && text[pos] == '}')
             {
+                if (cases.Count == 0)
+                {
+                    error = "Plural block must contain at least an 'other' branch.";
+                    return false;
+                }
+                if (hasOtherCase is false)
+                {
+                    error = "Plural block must define an 'other' branch.";
+                    return false;
+                }
+
                 closingBrace = pos;
-                return cases.Count > 0;
+                return true;
             }
 
             var selStart = pos;
@@ -296,60 +330,139 @@ public sealed class DefaultTextFormatter : ITextFormatter
                 pos++;
 
             if (pos >= text.Length || text[pos] != '{' || string.IsNullOrEmpty(selector))
-                return false;
-
-            // 读取嵌套平衡大括号内部文本 (区分字面转义 {{ / }} 与嵌套占位符/复数块, 正确处理 {{{0}}} 等边界)
-            pos++;
-            var bodyStart = pos;
-            var depth = 1;
-            var escapedBraceBalance = 0;
-            while (pos < text.Length && depth > 0)
             {
-                if (text[pos] == '{')
-                {
-                    if (pos + 1 < text.Length && text[pos + 1] == '{')
-                    {
-                        escapedBraceBalance++;
-                        pos += 2;
-                        continue;
-                    }
-                    depth++;
-                    pos++;
-                }
-                else if (text[pos] == '}')
-                {
-                    // 处于内层嵌套 (depth > 1) 时优先闭合内层占位符/复数块, 仅在分支顶层 (depth == 1) 按转义配对消费 }}
-                    if (depth > 1)
-                    {
-                        depth--;
-                        pos++;
-                    }
-                    else if (
-                        escapedBraceBalance > 0
-                        && pos + 1 < text.Length
-                        && text[pos + 1] == '}'
-                    )
-                    {
-                        escapedBraceBalance--;
-                        pos += 2;
-                    }
-                    else
-                    {
-                        depth--;
-                        pos++;
-                    }
-                }
-                else
-                {
-                    pos++;
-                }
+                error = "Malformed plural case syntax.";
+                return false;
             }
 
-            if (depth != 0 || escapedBraceBalance != 0)
+            if (IsValidPluralSelector(selector) is false)
+            {
+                error = $"Invalid plural selector '{selector}'.";
                 return false;
+            }
 
-            var body = text.Substring(bodyStart, pos - bodyStart - 1);
+            if (string.Equals(selector, "other", StringComparison.OrdinalIgnoreCase))
+                hasOtherCase = true;
+
+            // 读取嵌套平衡大括号内部文本, 遇到内层复数块时递归完整跳过以隔离不同层级的转义大括号
+            if (TryReadPluralCaseBody(text, pos, depth, out var body, out var nextPos) is false)
+            {
+                error = "Unbalanced braces inside plural branch.";
+                return false;
+            }
+
+            pos = nextPos;
             cases.Add((selector, body));
+        }
+
+        error = "Unterminated plural block.";
+        return false;
+    }
+
+    private static bool TryReadPluralCaseBody(
+        string text,
+        int openBraceIndex,
+        int depth,
+        out string body,
+        out int nextPosition
+    )
+    {
+        body = string.Empty;
+        nextPosition = openBraceIndex;
+        var pos = openBraceIndex + 1;
+        var bodyStart = pos;
+        var escapedCount = 0;
+
+        while (pos < text.Length)
+        {
+            var ch = text[pos];
+            if (ch == '{')
+            {
+                if (pos + 1 < text.Length && text[pos + 1] == '{')
+                {
+                    escapedCount++;
+                    pos += 2;
+                    continue;
+                }
+
+                // 若遇到内层嵌套复数块, 递归完整跳过该复数块以避免其分支语法与外层转义大括号混淆
+                if (
+                    TryParsePluralBlock(
+                        text,
+                        pos,
+                        out _,
+                        out _,
+                        out var nestedPluralEnd,
+                        out var nestedError,
+                        depth + 1
+                    )
+                )
+                {
+                    pos = nestedPluralEnd + 1;
+                    continue;
+                }
+                if (nestedError is not null)
+                    return false;
+
+                // 普通内层占位符 (如 {0}, {0:N2}), 查找到对应闭合 '}'
+                var closeIdx = pos + 1;
+                while (closeIdx < text.Length && text[closeIdx] != '}' && text[closeIdx] != '{')
+                    closeIdx++;
+
+                if (closeIdx >= text.Length || text[closeIdx] != '}')
+                    return false;
+
+                pos = closeIdx + 1;
+                continue;
+            }
+
+            if (ch == '}')
+            {
+                if (escapedCount > 0 && pos + 1 < text.Length && text[pos + 1] == '}')
+                {
+                    escapedCount--;
+                    pos += 2;
+                    continue;
+                }
+
+                if (escapedCount != 0)
+                    return false;
+
+                body = text.Substring(bodyStart, pos - bodyStart);
+                nextPosition = pos + 1;
+                return true;
+            }
+
+            pos++;
+        }
+
+        return false;
+    }
+
+    private static bool IsValidPluralSelector(string selector)
+    {
+        if (
+            string.Equals(selector, "zero", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(selector, "one", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(selector, "two", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(selector, "few", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(selector, "many", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(selector, "other", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return true;
+        }
+
+        if (selector.Length > 1 && selector[0] == '=')
+        {
+            return double.TryParse(
+                    selector.Substring(1),
+                    NumberStyles.Float,
+                    CultureInfo.InvariantCulture,
+                    out var parsed
+                )
+                && double.IsNaN(parsed) is false
+                && double.IsInfinity(parsed) is false;
         }
 
         return false;
@@ -415,6 +528,9 @@ public sealed class DefaultTextFormatter : ITextFormatter
         return -1;
     }
 
+    /// <summary>
+    /// 轻量 CLDR 复数分类解析 (仅对整数值应用语言复数规则, 小数与非有限数值均归入 other)
+    /// </summary>
     private static string ResolvePluralCategory(double value, CultureInfo culture)
     {
         if (double.IsNaN(value) || double.IsInfinity(value))

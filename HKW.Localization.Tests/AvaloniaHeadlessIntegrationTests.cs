@@ -479,6 +479,43 @@ public sealed class AvaloniaHeadlessIntegrationTests
         Assert.AreEqual(1, staticExt.ResolveScopeCallCount);
     }
 
+    [TestMethod]
+    public void TrExtension_SparseArgSlotsUpToArg3_ShouldPreserveMissingIntermediateSlots()
+    {
+        var manager = new LocalizationManager();
+        manager.RegisterProvider(
+            new Providers.MemoryLocalizationProvider("SparseSlotScope").AddLanguage(
+                new LanguageMetadata("en", "English"),
+                new Dictionary<string, string> { ["Quad"] = "[{0}|{1}|{2}|{3}]" }
+            )
+        );
+        AvaloniaLocalizationHost.Initialize(manager);
+
+        var extension = new TrExtension("Quad")
+        {
+            Scope = "SparseSlotScope",
+            Manager = manager,
+            Arg1 = "mid",
+            Arg3 = new Binding { Source = "end" },
+        };
+        var multiBinding = (MultiBinding)extension.ProvideValue(null!);
+        Assert.HasCount(2, multiBinding.Bindings);
+
+        Window? window = null;
+        TextBlock? textBlock = null;
+        Dispatcher.UIThread.Invoke(() =>
+        {
+            textBlock = new TextBlock();
+            textBlock.Bind(TextBlock.TextProperty, multiBinding);
+            window = new Window { Content = textBlock };
+            window.Show();
+        });
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.AreEqual("[|mid||end]", textBlock!.Text);
+        Dispatcher.UIThread.Invoke(() => window!.Close());
+    }
+
     private sealed class CountingTypedTrExtension(ILocalizationScope scope, TestLangKey key)
         : TypedTrExtension<TestLangKey>(key)
     {

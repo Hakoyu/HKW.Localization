@@ -103,7 +103,7 @@ using var scopedLang = AppLang.Create(customManager);
 
 `RegisterProvider(provider)` 与 `ILocalizationScope.Reload()` 默认在刷新快照后广播作用域变更通知（若当前语言的 `LanguageMetadata` 发生变化，还会同步广播 `LocalizationManager.CultureChanged`）。如需仅预加载但暂不广播，可调用 `RegisterProvider(provider, notify: false)` 或 `scope.Reload(notify: false)`，之后再调用 `scope.Reload()` 或 `ReloadAllScopes()`。`ILocalizationScope` 同时支持索引器 `scope["Common.Save"]` 与 `GetAllKeys()` 快照键枚举，`MemoryLocalizationProvider` 支持 `RemoveLanguage(...)` 与 `Clear()`。
 
-默认 `DefaultTextFormatter` 支持标准索引格式与轻量 CLDR 复数子集（内置 `zh/ja/ko/vi/th`、`fr/pt`、`ru/uk`、`pl`、`ar` 及默认西欧规则；其中东亚语言为兼容常见简化模板在精确整数 `1` 时亦允许命中 `one`），并支持复数文本中的 `#`、`\#` 与 `'#'` 字面转义。
+默认 `DefaultTextFormatter` 支持标准索引格式与轻量 CLDR 复数子集（内置 `zh/ja/ko/vi/th`、`fr/pt`、`ru/uk`、`pl`、`ar` 及默认西欧整数复数规则；其中东亚语言为兼容常见简化模板在精确整数 `1` 时亦允许命中 `one`），并支持复数文本中的 `#`、`\#` 与 `'#'` 字面转义。编译期与运行期均强制校验复数分支选择器（仅允许 `zero`/`one`/`two`/`few`/`many`/`other` 或 `=<数字>`）以及必选 `other` 分支。
 
 ## MSBuild 约定配置属性（零代码模式与自动引入）
 

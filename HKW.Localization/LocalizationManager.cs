@@ -23,9 +23,11 @@ public sealed class LocalizationManager
 #if NET10_0_OR_GREATER
     private readonly Lock _stateLock = new();
     private readonly Lock _metadataLock = new();
+    private readonly Lock _scopeLifecycleLock = new();
 #else
     private readonly object _stateLock = new();
     private readonly object _metadataLock = new();
+    private readonly object _scopeLifecycleLock = new();
 #endif
     private string _currentCultureCode = "en";
     private CultureInfo _currentCultureInfo = TryGetCultureInfo("en");
@@ -55,7 +57,8 @@ public sealed class LocalizationManager
     }
 
     /// <summary>
-    /// 默认回退文化代码 (所有回退链的最终兜底语言, 默认 "en")
+    /// 默认回退文化代码 (所有回退链的最终兜底语言, 默认 "en").
+    /// 设置新值时会立即调用 ReloadAllScopes() 重新加载全部作用域快照并广播通知.
     /// </summary>
     public string DefaultFallbackCulture
     {
@@ -148,7 +151,7 @@ public sealed class LocalizationManager
     }
 
     /// <summary>
-    /// 尝试移除已清空数据源的作用域 (适用于插件卸载后释放空闲作用域条目)
+    /// 尝试移除已清空数据源的作用域 (适用于插件卸载后释放空闲作用域条目; 移除后同作用域的旧引用将不再参与后续切换)
     /// </summary>
     /// <param name="scopeName">作用域名称</param>
     /// <returns>若作用域存在且无已注册数据源并成功移除则返回 true, 否则返回 false</returns>
@@ -158,13 +161,16 @@ public sealed class LocalizationManager
             return false;
 
         var normalized = scopeName.Trim();
-        if (_scopes.TryGetValue(normalized, out var scope) is false)
-            return false;
+        lock (_scopeLifecycleLock)
+        {
+            if (_scopes.TryGetValue(normalized, out var scope) is false)
+                return false;
 
-        if (scope.HasProviders)
-            return false;
+            if (scope.TryMarkRemovedIfEmpty() is false)
+                return false;
 
-        return _scopes.TryRemove(normalized, out _);
+            return _scopes.TryRemove(normalized, out _);
+        }
     }
 
     /// <summary>
@@ -180,9 +186,17 @@ public sealed class LocalizationManager
         if (provider is ILocalizationErrorSource errorSource)
             errorSource.SetErrorReporter(RaiseError);
 
-        var scope = GetOrCreateInternalScope(scopeName);
-        if (scope.AddProvider(provider) is false)
-            return;
+        LocalizationScope scope;
+        while (true)
+        {
+            scope = GetOrCreateInternalScope(scopeName);
+            var addResult = scope.AddProvider(provider);
+            if (addResult == LocalizationScope.AddProviderResult.ScopeRemoved)
+                continue;
+            if (addResult == LocalizationScope.AddProviderResult.Duplicate)
+                return;
+            break;
+        }
 
         var metadataChanged = RefreshCurrentLanguageMetadataWithChangeDetection(out var metadata);
         if (notify)
@@ -272,7 +286,7 @@ public sealed class LocalizationManager
             directoryPath,
             normalizedScope,
             priority,
-            enableHotReload,
+            enableHotReload: false,
             onExternalChanged: () =>
             {
                 if (
@@ -284,6 +298,9 @@ public sealed class LocalizationManager
             }
         );
         RegisterProvider(provider);
+        // 先在 RegisterProvider 中完成错误回调绑定, 再启动 Watcher 避免窗口期错误丢失
+        if (enableHotReload)
+            provider.TryStartWatcher();
         return provider;
     }
 
@@ -430,7 +447,7 @@ public sealed class LocalizationManager
         }
 
         // 同语言族回退 (例如 fr-CA -> fr-FR, de-AT -> de-DE, ko -> ko-KR)
-        var primaryLanguage = ExtractPrimaryLanguageSubtag(sys.Name);
+        var primaryLanguage = CultureFallbackResolver.ExtractPrimaryLanguageSubtag(sys.Name);
         if (string.IsNullOrEmpty(primaryLanguage) is false)
         {
             string? familyMatch = null;
@@ -438,7 +455,7 @@ public sealed class LocalizationManager
             {
                 if (
                     string.Equals(
-                        ExtractPrimaryLanguageSubtag(code),
+                        CultureFallbackResolver.ExtractPrimaryLanguageSubtag(code),
                         primaryLanguage,
                         StringComparison.OrdinalIgnoreCase
                     )
@@ -483,126 +500,13 @@ public sealed class LocalizationManager
         IReadOnlyDictionary<string, LanguageMetadata>? metadataMap = null
     )
     {
-        var chain = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var resolvedMetaMap = metadataMap ?? BuildLanguageMetadataMap();
-
-        AppendFallbackCandidates(cultureCode, resolvedMetaMap, chain, seen);
-
-        if (includeDefault)
-            AppendFallbackCandidates(DefaultFallbackCulture, resolvedMetaMap, chain, seen);
-
-        return chain;
-    }
-
-    private static void AppendFallbackCandidates(
-        string cultureCode,
-        IReadOnlyDictionary<string, LanguageMetadata> resolvedMetaMap,
-        List<string> chain,
-        HashSet<string> seen
-    )
-    {
-        if (string.IsNullOrWhiteSpace(cultureCode))
-            return;
-
-        var normalized = cultureCode.Trim();
-
-        void AddIfNew(string? c)
-        {
-            if (string.IsNullOrWhiteSpace(c) is false && seen.Add(c!.Trim()))
-                chain.Add(c!.Trim());
-        }
-
-        AddIfNew(normalized);
-
-        // 递归展开元信息中显式声明的多级 ParentCulture (使用 visited 防止循环, 单次查找复用快照字典)
-        var currentMetaCode = normalized;
-        var parentVisited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { normalized };
-        for (var depth = 0; depth < 16; depth++)
-        {
-            if (
-                resolvedMetaMap.TryGetValue(currentMetaCode, out var meta) is false
-                || meta.ParentCulture is null
-            )
-                break;
-
-            var parentCode = meta.ParentCulture;
-            if (parentVisited.Add(parentCode) is false)
-                break;
-
-            AddIfNew(parentCode);
-            currentMetaCode = parentCode;
-        }
-
-        void AddDefaultRegionForNeutral(string candidate)
-        {
-            if (string.Equals(candidate, "en", StringComparison.OrdinalIgnoreCase))
-                AddIfNew("en-US");
-            else if (string.Equals(candidate, "ja", StringComparison.OrdinalIgnoreCase))
-                AddIfNew("ja-JP");
-        }
-
-        // 中文区域特殊回退映射
-        if (
-            normalized.StartsWith("zh-TW", StringComparison.OrdinalIgnoreCase)
-            || normalized.StartsWith("zh-HK", StringComparison.OrdinalIgnoreCase)
-            || normalized.StartsWith("zh-MO", StringComparison.OrdinalIgnoreCase)
-            || normalized.StartsWith("zh-Hant", StringComparison.OrdinalIgnoreCase)
-        )
-        {
-            AddIfNew("zh-Hant");
-            AddIfNew("zh-TW");
-            AddIfNew("zh-Hans");
-            AddIfNew("zh");
-        }
-        else if (
-            normalized.StartsWith("zh-CN", StringComparison.OrdinalIgnoreCase)
-            || normalized.StartsWith("zh-SG", StringComparison.OrdinalIgnoreCase)
-            || normalized.StartsWith("zh-Hans", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalized, "zh", StringComparison.OrdinalIgnoreCase)
-        )
-        {
-            AddIfNew("zh-Hans");
-            AddIfNew("zh-CN");
-            AddIfNew("zh");
-        }
-        else
-        {
-            AddDefaultRegionForNeutral(normalized);
-        }
-
-        // 标准父文化逐级截断 (如 ja-JP -> ja -> ja-JP, en-GB -> en -> en-US)
-        var dash = normalized.LastIndexOf('-');
-        while (dash > 0)
-        {
-            var parent = normalized.Substring(0, dash);
-            AddIfNew(parent);
-            AddDefaultRegionForNeutral(parent);
-            dash = parent.LastIndexOf('-');
-        }
-
-        // 同语言族回退 (使用已发现语言表匹配如 fr-CA -> fr -> fr-FR, ar-EG -> ar -> ar-SA)
-        var primaryLanguage = ExtractPrimaryLanguageSubtag(normalized);
-        if (string.IsNullOrEmpty(primaryLanguage) is false)
-        {
-            var familyMatches = new List<string>();
-            foreach (var candidateCode in resolvedMetaMap.Keys)
-            {
-                if (
-                    string.Equals(
-                        ExtractPrimaryLanguageSubtag(candidateCode),
-                        primaryLanguage,
-                        StringComparison.OrdinalIgnoreCase
-                    )
-                )
-                {
-                    familyMatches.Add(candidateCode);
-                }
-            }
-            familyMatches.Sort(StringComparer.OrdinalIgnoreCase);
-            foreach (var match in familyMatches)
-                AddIfNew(match);
-        }
+        return CultureFallbackResolver.BuildFallbackChain(
+            cultureCode,
+            DefaultFallbackCulture,
+            includeDefault,
+            resolvedMetaMap
+        );
     }
 
     internal (string Code, CultureInfo Info) GetCurrentCultureState()
@@ -748,74 +652,8 @@ public sealed class LocalizationManager
         return left.ContentEquals(right);
     }
 
-    private Dictionary<string, LanguageMetadata> BuildLanguageMetadataMap()
-    {
-        var ranked = new Dictionary<
-            string,
-            (LanguageMetadata Metadata, int Priority, string ScopeName)
-        >(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var scope in _scopes.Values.OrderBy(s => s.ScopeName, StringComparer.Ordinal))
-        {
-            foreach (var entry in scope.DiscoverLanguagesWithPriority())
-            {
-                var candidate = entry.Metadata;
-                if (ranked.TryGetValue(candidate.CultureCode, out var existing) is false)
-                {
-                    ranked[candidate.CultureCode] = (candidate, entry.Priority, scope.ScopeName);
-                    continue;
-                }
-
-                if (
-                    ShouldReplaceMetadata(
-                        existing.Metadata,
-                        existing.Priority,
-                        existing.ScopeName,
-                        candidate,
-                        entry.Priority,
-                        scope.ScopeName
-                    )
-                )
-                {
-                    ranked[candidate.CultureCode] = (candidate, entry.Priority, scope.ScopeName);
-                }
-            }
-        }
-
-        var map = new Dictionary<string, LanguageMetadata>(
-            ranked.Count,
-            StringComparer.OrdinalIgnoreCase
-        );
-        foreach (var kv in ranked)
-            map[kv.Key] = kv.Value.Metadata;
-        return map;
-    }
-
-    private static bool ShouldReplaceMetadata(
-        LanguageMetadata existing,
-        int existingPriority,
-        string existingScope,
-        LanguageMetadata candidate,
-        int candidatePriority,
-        string candidateScope
-    )
-    {
-        if (candidatePriority != existingPriority)
-            return candidatePriority > existingPriority;
-        if (candidate.IsExternal != existing.IsExternal)
-            return candidate.IsExternal;
-        return string.Compare(candidateScope, existingScope, StringComparison.Ordinal) >= 0;
-    }
-
-    private static string ExtractPrimaryLanguageSubtag(string cultureCode)
-    {
-        if (string.IsNullOrWhiteSpace(cultureCode))
-            return string.Empty;
-
-        var trimmed = cultureCode.Trim();
-        var dash = trimmed.IndexOf('-');
-        return dash > 0 ? trimmed.Substring(0, dash) : trimmed;
-    }
+    private Dictionary<string, LanguageMetadata> BuildLanguageMetadataMap() =>
+        CultureFallbackResolver.BuildLanguageMetadataMap(_scopes.Values);
 
     internal LanguageMetadata? FindLanguageMetadata(string cultureCode)
     {
@@ -840,11 +678,19 @@ public sealed class LocalizationManager
 
     private LocalizationScope GetOrCreateInternalScope(string scopeName)
     {
-        return _scopes.GetOrAdd(scopeName, name =>
+        if (_scopes.TryGetValue(scopeName, out var existing) && existing.IsRemoved is false)
+            return existing;
+
+        lock (_scopeLifecycleLock)
         {
+            if (_scopes.TryGetValue(scopeName, out existing) && existing.IsRemoved is false)
+                return existing;
+
             var (code, info) = GetCurrentCultureState();
-            return new LocalizationScope(this, name, code, info);
-        });
+            var created = new LocalizationScope(this, scopeName, code, info);
+            _scopes[scopeName] = created;
+            return created;
+        }
     }
 
     private static CultureInfo TryGetCultureInfo(string code)

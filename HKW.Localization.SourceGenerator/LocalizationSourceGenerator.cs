@@ -41,6 +41,10 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         "ObserveFormat",
         "ObserveText",
         "ObserveFormatText",
+        "_allPropertiesChangedEventArgs",
+        "_scope",
+        "_canDispose",
+        "_cultureChangedHandler",
         "Equals",
         "GetHashCode",
         "GetType",
@@ -97,11 +101,16 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             {
                 var targets = MergeTargets(data.Left.Left, data.Left.Right);
                 var files = data.Right.AsImmutableArray();
+                var usedClasses = new HashSet<string>(StringComparer.Ordinal);
                 var usedKeyEnums = new HashSet<string>(StringComparer.Ordinal);
 
                 foreach (var target in targets)
                 {
                     if (string.IsNullOrEmpty(target.InvalidReason) is false)
+                        continue;
+
+                    var classFullName = GetQualifiedTypeName(target.Namespace, target.ClassName);
+                    if (usedClasses.Add(classFullName) is false)
                         continue;
 
                     var enumFullName = GetQualifiedTypeName(target.Namespace, target.KeyEnumName);
@@ -123,6 +132,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                 var reportedInvalidPrimaryPaths = new HashSet<string>(
                     StringComparer.OrdinalIgnoreCase
                 );
+                var usedClasses = new HashSet<string>(StringComparer.Ordinal);
                 var usedKeyEnums = new HashSet<string>(StringComparer.Ordinal);
 
                 foreach (var targetWithLocation in targets)
@@ -133,6 +143,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                         files,
                         validatedPrimaryPaths,
                         reportedInvalidPrimaryPaths,
+                        usedClasses,
                         usedKeyEnums
                     );
                 }
@@ -514,6 +525,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         ImmutableArray<ParsedJsonFile> jsonFiles,
         HashSet<string> validatedPrimaryPaths,
         HashSet<string> reportedInvalidPrimaryPaths,
+        HashSet<string> usedClasses,
         HashSet<string> usedKeyEnums
     )
     {
@@ -528,6 +540,20 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                     targetLocation,
                     target.ClassName,
                     target.InvalidReason
+                )
+            );
+            return;
+        }
+
+        var classFullName = GetQualifiedTypeName(target.Namespace, target.ClassName);
+        if (usedClasses.Add(classFullName) is false)
+        {
+            spc.ReportDiagnostic(
+                Diagnostic.Create(
+                    LocalizationDiagnostics.InvalidClassDeclaration,
+                    targetLocation,
+                    target.ClassName,
+                    $"duplicate [LocalizationClass] declaration on partial class '{classFullName}'"
                 )
             );
             return;

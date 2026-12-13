@@ -24,6 +24,14 @@ internal sealed class LocalizationScope : ILocalizationScope
     private string _cultureCode;
     private CultureInfo _cultureInfo;
     private long _notificationVersion;
+    private bool _isRemoved;
+
+    public enum AddProviderResult
+    {
+        Added,
+        Duplicate,
+        ScopeRemoved,
+    }
 
     public string ScopeName { get; }
     public string CurrentCultureCode => Volatile.Read(ref _cultureCode);
@@ -53,24 +61,48 @@ internal sealed class LocalizationScope : ILocalizationScope
         }
     }
 
+    public bool IsRemoved
+    {
+        get
+        {
+            lock (_providerLock)
+                return _isRemoved;
+        }
+    }
+
+    public bool TryMarkRemovedIfEmpty()
+    {
+        lock (_providerLock)
+        {
+            if (_isRemoved || _providers.Count > 0)
+                return false;
+
+            _isRemoved = true;
+            return true;
+        }
+    }
+
     public bool ContainsProvider(ILocalizationProvider provider)
     {
         lock (_providerLock)
             return _providers.Contains(provider);
     }
 
-    public bool AddProvider(ILocalizationProvider provider)
+    public AddProviderResult AddProvider(ILocalizationProvider provider)
     {
         lock (_providerLock)
         {
+            if (_isRemoved)
+                return AddProviderResult.ScopeRemoved;
+
             if (_providers.Contains(provider))
-                return false;
+                return AddProviderResult.Duplicate;
 
             _providers.Add(provider);
             _providers.Sort((a, b) => a.Priority.CompareTo(b.Priority));
         }
         RebuildSnapshotFromManager(invalidateProviderCache: false);
-        return true;
+        return AddProviderResult.Added;
     }
 
     public bool RemoveProvider(ILocalizationProvider provider)

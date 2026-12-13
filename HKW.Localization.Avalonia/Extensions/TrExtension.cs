@@ -6,7 +6,9 @@ using Avalonia.Markup.Xaml;
 namespace HKW.Localization.Avalonia.Extensions;
 
 /// <summary>
-/// 通用零反射热切换本地化标记扩展基类 (业务项目可继承为 5 行强类型枚举特化版本, 如 {loc:AppTr Studio_ExportCurrent})
+/// 通用零反射热切换本地化标记扩展基类 (业务项目可继承为 5 行强类型枚举特化版本, 如 {loc:AppTr Studio_ExportCurrent}).
+/// 参数槽位 Arg0..Arg3 按最高非 null 槽位确定参数数量: 中间未设置的槽位以空字符串占位, 尾部未设置槽位不参与格式化;
+/// 动态绑定产生的 AvaloniaProperty.UnsetValue 与无效 BindingNotification 会自动清洗为空字符串.
 /// </summary>
 public abstract class LocalizedTextExtensionBase : MarkupExtension
 {

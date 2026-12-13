@@ -1270,10 +1270,18 @@ public class LocalizationRuntimeTests
             Assert.IsTrue(manager.UnregisterProvider(provider));
 
             var reloadNotified = 0;
-            scope.CultureChanged += (_, _) => Interlocked.Increment(ref reloadNotified);
+            using var reloadedSignal = new ManualResetEventSlim(false);
+            scope.CultureChanged += (_, _) =>
+            {
+                Interlocked.Increment(ref reloadNotified);
+                reloadedSignal.Set();
+            };
 
             File.WriteAllText(filePath, """{ "Title": "v2" }""");
-            Thread.Sleep(350);
+            Assert.IsFalse(
+                reloadedSignal.Wait(TimeSpan.FromMilliseconds(350)),
+                "Unregistered directory provider should not trigger scope reload."
+            );
 
             Assert.AreEqual(0, Volatile.Read(ref reloadNotified));
         }
@@ -1310,6 +1318,124 @@ public class LocalizationRuntimeTests
         Assert.AreSame(TestLang.Instance.BoundScope, TestLang.Scope);
         Assert.AreSame(manager.GetScope(TestLang.ScopeName), scoped.BoundScope);
         Assert.AreNotSame(TestLang.Scope, scoped.BoundScope);
+    }
+
+    [TestMethod]
+    public void DefaultTextFormatter_StrictPluralValidationNestedEscapesAndEmptyArgs_ShouldBehaveConsistently()
+    {
+        var formatter = DefaultTextFormatter.Instance;
+        var en = CultureInfo.GetCultureInfo("en-US");
+
+        // 缺失 other 分支与非法选择器在严格模式下应失败并回退原文
+        const string missingOther = "{0, plural, =0{none} one{1 item}}";
+        Assert.IsFalse(formatter.TryFormat(missingOther, en, [5], out var fb1, out var err1));
+        Assert.AreEqual(missingOther, fb1);
+        Assert.IsNotNull(err1);
+
+        const string badSelector = "{0, plural, bogus{x} other{ok}}";
+        Assert.IsFalse(formatter.TryFormat(badSelector, en, [1], out var fb2, out var err2));
+        Assert.AreEqual(badSelector, fb2);
+        Assert.IsNotNull(err2);
+
+        // 多层嵌套复数 + 内层转义花括号应按深度独立配平
+        const string nestedEscaped =
+            "{0, plural, other{{1, plural, one{{{{1}}}} other{{{lit}} #}}}}";
+        Assert.AreEqual("{1}", formatter.Format(nestedEscaped, en, [2, 1]));
+        Assert.AreEqual("{lit} 5", formatter.Format(nestedEscaped, en, [2, 5]));
+
+        // 空参数调用含复数块模板: 合法模板落入 other 分支; 非法模板返回错误
+        Assert.AreEqual(
+            "fallback",
+            formatter.Format("{0, plural, =0{zero} other{fallback}}", en, [])
+        );
+        Assert.IsFalse(formatter.TryFormat(missingOther, en, [], out _, out var emptyErr));
+        Assert.IsNotNull(emptyErr);
+    }
+
+    [TestMethod]
+    public async Task ConcurrentRegisterUnregisterAndTryRemoveScope_ShouldNeverLoseActiveProvider()
+    {
+        var manager = new LocalizationManager();
+        const string scopeName = "RaceScope";
+
+        using var stop = new CancellationTokenSource();
+        var removerTask = Task.Run(() =>
+        {
+            while (stop.IsCancellationRequested is false)
+                manager.TryRemoveScope(scopeName);
+        });
+
+        for (var i = 0; i < 200; i++)
+        {
+            var expected = $"val-{i}";
+            var provider = new MemoryLocalizationProvider(scopeName).AddLanguage(
+                new LanguageMetadata("en", "English"),
+                new Dictionary<string, string> { ["Key"] = expected }
+            );
+            manager.RegisterProvider(provider, notify: false);
+
+            // 刚注册完毕的作用域绝不能被并发 TryRemoveScope 误删
+            Assert.AreEqual(expected, manager.GetScope(scopeName).Get("Key", "missing"));
+            Assert.IsTrue(manager.UnregisterProvider(provider));
+        }
+
+        stop.Cancel();
+        await removerTask;
+    }
+
+    [TestMethod]
+    public void FileSystemProvider_DuplicateCultureFiles_ShouldLoadDeterministicallyAndReportError()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocDupFs_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(tempDir, "a-en.json"),
+                """
+                {
+                  "$meta": { "code": "en-US", "nativeName": "English A" },
+                  "Title": "FromA"
+                }
+                """
+            );
+            File.WriteAllText(
+                Path.Combine(tempDir, "b-en.json"),
+                """
+                {
+                  "$meta": { "code": "en-US", "nativeName": "English B" },
+                  "Title": "FromB"
+                }
+                """
+            );
+
+            var manager = new LocalizationManager();
+            var errors = new List<LocalizationErrorEventArgs>();
+            manager.ErrorOccurred += (_, e) => errors.Add(e);
+
+            using var provider = manager.RegisterDirectory(
+                "DupFsScope",
+                tempDir,
+                priority: 100,
+                enableHotReload: false
+            );
+            manager.SetCulture("en-US");
+
+            Assert.AreEqual("FromB", manager.GetScope("DupFsScope").Get("Title", "fb"));
+            Assert.IsTrue(
+                errors.Any(e =>
+                    e.Message.Contains(
+                        "Duplicate filesystem localization culture 'en-US'",
+                        StringComparison.Ordinal
+                    )
+                )
+            );
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, true);
+        }
     }
 
     private enum TempRegistryKey

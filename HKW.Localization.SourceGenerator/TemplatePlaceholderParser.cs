@@ -8,6 +8,7 @@ namespace HKW.Localization.SourceGenerator;
 internal static class TemplatePlaceholderParser
 {
     public const int MaxPlaceholderCount = 32;
+    private const int MaxPluralDepth = 8;
 
     public static List<int> ExtractPlaceholders(string template, out string? invalidDetail)
     {
@@ -185,11 +186,18 @@ internal static class TemplatePlaceholderParser
         int startBrace,
         SortedSet<int> indexes,
         out int closingBrace,
-        out string? error
+        out string? error,
+        int depth = 0
     )
     {
         closingBrace = -1;
         error = null;
+
+        if (depth > MaxPluralDepth)
+        {
+            error = text.Substring(startBrace, Math.Min(32, text.Length - startBrace));
+            return false;
+        }
 
         var comma1 = FindCommaBeforeCloseBrace(text, startBrace + 1);
         if (comma1 < 0)
@@ -226,6 +234,7 @@ internal static class TemplatePlaceholderParser
         indexes.Add(argIndex);
         var pos = comma2 + 1;
         var caseCount = 0;
+        var hasOtherCase = false;
 
         while (pos < text.Length)
         {
@@ -234,7 +243,7 @@ internal static class TemplatePlaceholderParser
 
             if (pos < text.Length && text[pos] == '}')
             {
-                if (caseCount == 0)
+                if (caseCount == 0 || hasOtherCase is false)
                 {
                     error = text.Substring(startBrace, pos - startBrace + 1);
                     return false;
@@ -262,58 +271,22 @@ internal static class TemplatePlaceholderParser
                 return false;
             }
 
-            pos++;
-            var bodyStart = pos;
-            var depth = 1;
-            var escapedBraceBalance = 0;
-            while (pos < text.Length && depth > 0)
+            if (IsValidPluralSelector(selector) is false)
             {
-                if (text[pos] == '{')
-                {
-                    if (pos + 1 < text.Length && text[pos + 1] == '{')
-                    {
-                        escapedBraceBalance++;
-                        pos += 2;
-                        continue;
-                    }
-                    depth++;
-                    pos++;
-                }
-                else if (text[pos] == '}')
-                {
-                    if (depth > 1)
-                    {
-                        depth--;
-                        pos++;
-                    }
-                    else if (
-                        escapedBraceBalance > 0
-                        && pos + 1 < text.Length
-                        && text[pos + 1] == '}'
-                    )
-                    {
-                        escapedBraceBalance--;
-                        pos += 2;
-                    }
-                    else
-                    {
-                        depth--;
-                        pos++;
-                    }
-                }
-                else
-                {
-                    pos++;
-                }
+                error = selector;
+                return false;
             }
 
-            if (depth != 0 || escapedBraceBalance != 0)
+            if (string.Equals(selector, "other", StringComparison.OrdinalIgnoreCase))
+                hasOtherCase = true;
+
+            if (TryReadPluralCaseBody(text, pos, depth, out var body, out var nextPos) is false)
             {
                 error = text.Substring(startBrace, Math.Min(32, text.Length - startBrace));
                 return false;
             }
 
-            var body = text.Substring(bodyStart, pos - bodyStart - 1);
+            pos = nextPos;
             if (ScanTemplateSegment(body, indexes, out var bodyError) is false)
             {
                 error = bodyError;
@@ -324,6 +297,115 @@ internal static class TemplatePlaceholderParser
         }
 
         error = text.Substring(startBrace, Math.Min(32, text.Length - startBrace));
+        return false;
+    }
+
+    private static bool TryReadPluralCaseBody(
+        string text,
+        int openBraceIndex,
+        int depth,
+        out string body,
+        out int nextPosition
+    )
+    {
+        body = string.Empty;
+        nextPosition = openBraceIndex;
+        var pos = openBraceIndex + 1;
+        var bodyStart = pos;
+        var escapedCount = 0;
+
+        while (pos < text.Length)
+        {
+            var ch = text[pos];
+            if (ch == '{')
+            {
+                if (pos + 1 < text.Length && text[pos + 1] == '{')
+                {
+                    escapedCount++;
+                    pos += 2;
+                    continue;
+                }
+
+                // 若遇到内层嵌套复数块, 递归完整跳过该复数块以避免其分支语法与外层转义大括号混淆
+                var scratchIndexes = new SortedSet<int>();
+                if (
+                    TryScanPluralBlock(
+                        text,
+                        pos,
+                        scratchIndexes,
+                        out var nestedPluralEnd,
+                        out var nestedError,
+                        depth + 1
+                    )
+                )
+                {
+                    pos = nestedPluralEnd + 1;
+                    continue;
+                }
+                if (nestedError is not null)
+                    return false;
+
+                // 普通内层占位符 (如 {0}, {0:N2}), 查找到对应闭合 '}'
+                var closeIdx = pos + 1;
+                while (closeIdx < text.Length && text[closeIdx] != '}' && text[closeIdx] != '{')
+                    closeIdx++;
+
+                if (closeIdx >= text.Length || text[closeIdx] != '}')
+                    return false;
+
+                pos = closeIdx + 1;
+                continue;
+            }
+
+            if (ch == '}')
+            {
+                if (escapedCount > 0 && pos + 1 < text.Length && text[pos + 1] == '}')
+                {
+                    escapedCount--;
+                    pos += 2;
+                    continue;
+                }
+
+                if (escapedCount != 0)
+                    return false;
+
+                body = text.Substring(bodyStart, pos - bodyStart);
+                nextPosition = pos + 1;
+                return true;
+            }
+
+            pos++;
+        }
+
+        return false;
+    }
+
+    private static bool IsValidPluralSelector(string selector)
+    {
+        if (
+            string.Equals(selector, "zero", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(selector, "one", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(selector, "two", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(selector, "few", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(selector, "many", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(selector, "other", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return true;
+        }
+
+        if (selector.Length > 1 && selector[0] == '=')
+        {
+            return double.TryParse(
+                    selector.Substring(1),
+                    NumberStyles.Float,
+                    CultureInfo.InvariantCulture,
+                    out var parsed
+                )
+                && double.IsNaN(parsed) is false
+                && double.IsInfinity(parsed) is false;
+        }
+
         return false;
     }
 
