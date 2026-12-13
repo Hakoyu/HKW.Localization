@@ -171,6 +171,8 @@ public sealed class FileSystemJsonLocalizationProvider
     private long _cacheGeneration;
     private FileSystemWatcher? _watcher;
     private Timer? _debounceTimer;
+    private readonly ManualResetEventSlim _callbacksIdle = new(initialState: true);
+    private int _activeCallbacks;
     private Action<LocalizationErrorEventArgs>? _errorReporter;
     private bool _disposed;
 
@@ -416,6 +418,8 @@ public sealed class FileSystemJsonLocalizationProvider
 
             if (_debounceMilliseconds == 0)
             {
+                if (EnterCallbackLocked() is false)
+                    return;
                 invokeImmediately = true;
             }
             else if (_debounceTimer is null)
@@ -434,25 +438,50 @@ public sealed class FileSystemJsonLocalizationProvider
         }
 
         if (invokeImmediately)
-            InvokeExternalChangedSafely();
+            InvokeExternalChangedEntered();
     }
 
     private void OnDebounceElapsed(object? state)
     {
         lock (_watcherLock)
         {
-            if (_disposed)
+            if (EnterCallbackLocked() is false)
                 return;
         }
 
-        InvokeExternalChangedSafely();
+        InvokeExternalChangedEntered();
     }
 
-    private void InvokeExternalChangedSafely()
+    private bool EnterCallbackLocked()
+    {
+        if (_disposed)
+            return false;
+
+        if (Interlocked.Increment(ref _activeCallbacks) == 1)
+            _callbacksIdle.Reset();
+        return true;
+    }
+
+    private void ExitCallback()
+    {
+        lock (_watcherLock)
+        {
+            if (Interlocked.Decrement(ref _activeCallbacks) == 0)
+                _callbacksIdle.Set();
+        }
+    }
+
+    private void InvokeExternalChangedEntered()
     {
         try
         {
+            if (Volatile.Read(ref _disposed))
+                return;
+
             InvalidateCache();
+            if (Volatile.Read(ref _disposed))
+                return;
+
             _onExternalChanged?.Invoke();
         }
         catch (Exception ex)
@@ -468,10 +497,14 @@ public sealed class FileSystemJsonLocalizationProvider
                     )
                 );
         }
+        finally
+        {
+            ExitCallback();
+        }
     }
 
     /// <summary>
-    /// 释放文件监视器与防抖定时器资源
+    /// 释放文件监视器与防抖定时器资源 (等待正在执行的热重载回调完成后返回)
     /// </summary>
     public void Dispose()
     {
@@ -489,7 +522,6 @@ public sealed class FileSystemJsonLocalizationProvider
             _debounceTimer = null;
         }
 
-        timer?.Dispose();
         if (watcher is not null)
         {
             watcher.EnableRaisingEvents = false;
@@ -500,6 +532,16 @@ public sealed class FileSystemJsonLocalizationProvider
             watcher.Error -= OnWatcherError;
             watcher.Dispose();
         }
+
+        if (timer is not null)
+        {
+            using var timerDisposed = new ManualResetEvent(false);
+            if (timer.Dispose(timerDisposed))
+                timerDisposed.WaitOne();
+        }
+
+        _callbacksIdle.Wait();
+        _callbacksIdle.Dispose();
     }
 }
 

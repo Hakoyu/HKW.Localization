@@ -1,14 +1,17 @@
 <Project>
-  <!-- 自动将主语言或约定目录中的 JSON 语言文件加入 AdditionalFiles 与 EmbeddedResource (先 Remove 再 Include 以防与用户手动声明重复) -->
+  <!-- 自动将主语言或约定目录中的 JSON 语言文件加入 AdditionalFiles 与 EmbeddedResource (同时兼容相对路径与绝对路径去重, 跨平台路径规范化) -->
   <PropertyGroup Condition="'$(HkwLocalizationDirectory)' != ''">
-    <_HkwLocalizationAbsoluteDirectory>$(MSBuildProjectDirectory)\$(HkwLocalizationDirectory)</_HkwLocalizationAbsoluteDirectory>
+    <_HkwLocalizationTrimmedDirectory>$([System.String]::Copy('$(HkwLocalizationDirectory)').TrimEnd('\', '/'))</_HkwLocalizationTrimmedDirectory>
+    <_HkwLocalizationAbsoluteDirectory>$([System.IO.Path]::GetFullPath('$([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(_HkwLocalizationTrimmedDirectory)'))'))</_HkwLocalizationAbsoluteDirectory>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(HkwLocalizationAutoInclude)' != 'false' and '$(_HkwLocalizationAbsoluteDirectory)' != '' and Exists('$(_HkwLocalizationAbsoluteDirectory)')">
-    <AdditionalFiles Remove="$(_HkwLocalizationAbsoluteDirectory)\*.json" />
-    <AdditionalFiles Include="$(_HkwLocalizationAbsoluteDirectory)\*.json" />
-    <EmbeddedResource Remove="$(_HkwLocalizationAbsoluteDirectory)\*.json" />
-    <EmbeddedResource Include="$(_HkwLocalizationAbsoluteDirectory)\*.json" />
+    <AdditionalFiles Remove="$(_HkwLocalizationTrimmedDirectory)/*.json" />
+    <AdditionalFiles Remove="$(_HkwLocalizationAbsoluteDirectory)/*.json" />
+    <AdditionalFiles Include="$(_HkwLocalizationTrimmedDirectory)/*.json" />
+    <EmbeddedResource Remove="$(_HkwLocalizationTrimmedDirectory)/*.json" />
+    <EmbeddedResource Remove="$(_HkwLocalizationAbsoluteDirectory)/*.json" />
+    <EmbeddedResource Include="$(_HkwLocalizationTrimmedDirectory)/*.json" />
   </ItemGroup>
 
   <ItemGroup>

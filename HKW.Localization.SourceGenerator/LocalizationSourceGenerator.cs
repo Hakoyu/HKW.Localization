@@ -36,8 +36,12 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         "GetFallback",
         "Get",
         "Format",
+        "GetText",
+        "FormatText",
         "Observe",
         "ObserveFormat",
+        "ObserveText",
+        "ObserveFormatText",
         "Equals",
         "GetHashCode",
         "GetType",
@@ -111,8 +115,8 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
 
     private static readonly DiagnosticDescriptor DiagInvalidPlaceholder = new(
         id: "HKWLOC008",
-        title: "Invalid localization placeholder index",
-        messageFormat: "Key '{0}' in '{1}' has invalid placeholder index '{2}' (must be in range [0, {3}])",
+        title: "Invalid localization placeholder or template",
+        messageFormat: "Key '{0}' in '{1}' has invalid placeholder or template syntax '{2}' (index must be in range [0, {3}])",
         category: "HKW.Localization",
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true
@@ -130,16 +134,24 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
         // 1. 收集所有标记了 [LocalizationClass] 的类声明 (全值相等模型以保证增量缓存命中)
-        var classSpecs = context
+        var classSpecsWithLocations = context
             .SyntaxProvider.ForAttributeWithMetadataName(
                 LocalizationClassAttributeFullName,
                 predicate: static (node, _) => node is ClassDeclarationSyntax,
                 transform: static (ctx, _) => ExtractClassTarget(ctx)
             )
             .Where(static x => x is not null)
-            .Select(static (x, _) => x!)
+            .Select(static (x, _) => x!);
+
+        // 代码生成模型剥离源码行号位置信息, 防止文件上方增删空行或注释触发全量代码重算
+        var codeGenClassSpecs = classSpecsWithLocations
+            .Select(static (x, _) => x.Target)
             .Collect()
             .Select(static (arr, _) => new EquatableArray<LocalizationTarget>(arr));
+
+        var diagnosticClassSpecs = classSpecsWithLocations
+            .Collect()
+            .Select(static (arr, _) => new EquatableArray<LocalizationTargetWithLocation>(arr));
 
         // 2. 收集 MSBuild 属性约定声明 (可选零代码方式)
         var msbuildSpec = context.AnalyzerConfigOptionsProvider.Select(
@@ -158,34 +170,91 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             .Collect()
             .Select(static (arr, _) => new EquatableArray<JsonFileSnapshot>(arr));
 
-        var combined = classSpecs.Combine(msbuildSpec).Combine(jsonFiles);
+        var codeGenCombined = codeGenClassSpecs.Combine(msbuildSpec).Combine(jsonFiles);
+        var diagnosticCombined = diagnosticClassSpecs.Combine(msbuildSpec).Combine(jsonFiles);
 
-        context.RegisterSourceOutput(combined, static (spc, data) =>
-        {
-            var targets = new List<LocalizationTarget>(data.Left.Left.Length + 1);
-            foreach (var target in data.Left.Left)
-                targets.Add(target);
-
-            if (data.Left.Right is not null)
+        context.RegisterSourceOutput(
+            codeGenCombined.WithTrackingName("LocalizationCodeGen"),
+            static (spc, data) =>
             {
-                var msbuildTarget = data.Left.Right;
-                var alreadyDeclared = targets.Any(t =>
-                    string.Equals(t.Namespace, msbuildTarget.Namespace, StringComparison.Ordinal)
-                    && string.Equals(t.ClassName, msbuildTarget.ClassName, StringComparison.Ordinal)
-                );
-                if (alreadyDeclared is false)
-                    targets.Add(msbuildTarget);
+                var targets = MergeTargets(data.Left.Left, data.Left.Right);
+                var files = data.Right.AsImmutableArray();
+
+                foreach (var target in targets)
+                    EmitSourceForTarget(spc, target, files);
             }
+        );
 
-            var files = data.Right.AsImmutableArray();
-            var validatedPrimaryPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        context.RegisterSourceOutput(
+            diagnosticCombined.WithTrackingName("LocalizationDiagnostics"),
+            static (spc, data) =>
+            {
+                var targets = MergeTargetsWithLocations(data.Left.Left, data.Left.Right);
+                var files = data.Right.AsImmutableArray();
+                var validatedPrimaryPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var target in targets)
-                GenerateForTarget(spc, target, files, validatedPrimaryPaths);
-        });
+                foreach (var targetWithLocation in targets)
+                    ReportDiagnosticsForTarget(
+                        spc,
+                        targetWithLocation,
+                        files,
+                        validatedPrimaryPaths
+                    );
+            }
+        );
     }
 
-    private static LocalizationTarget? ExtractClassTarget(GeneratorAttributeSyntaxContext ctx)
+    private static List<LocalizationTarget> MergeTargets(
+        EquatableArray<LocalizationTarget> classTargets,
+        LocalizationTarget? msbuildTarget
+    )
+    {
+        var targets = new List<LocalizationTarget>(classTargets.Length + 1);
+        foreach (var target in classTargets)
+            targets.Add(target);
+
+        if (msbuildTarget is not null)
+        {
+            var alreadyDeclared = targets.Any(t =>
+                string.Equals(t.Namespace, msbuildTarget.Namespace, StringComparison.Ordinal)
+                && string.Equals(t.ClassName, msbuildTarget.ClassName, StringComparison.Ordinal)
+            );
+            if (alreadyDeclared is false)
+                targets.Add(msbuildTarget);
+        }
+
+        return targets;
+    }
+
+    private static List<LocalizationTargetWithLocation> MergeTargetsWithLocations(
+        EquatableArray<LocalizationTargetWithLocation> classTargets,
+        LocalizationTarget? msbuildTarget
+    )
+    {
+        var targets = new List<LocalizationTargetWithLocation>(classTargets.Length + 1);
+        foreach (var target in classTargets)
+            targets.Add(target);
+
+        if (msbuildTarget is not null)
+        {
+            var alreadyDeclared = targets.Any(t =>
+                string.Equals(t.Target.Namespace, msbuildTarget.Namespace, StringComparison.Ordinal)
+                && string.Equals(
+                    t.Target.ClassName,
+                    msbuildTarget.ClassName,
+                    StringComparison.Ordinal
+                )
+            );
+            if (alreadyDeclared is false)
+                targets.Add(new LocalizationTargetWithLocation(msbuildTarget, null));
+        }
+
+        return targets;
+    }
+
+    private static LocalizationTargetWithLocation? ExtractClassTarget(
+        GeneratorAttributeSyntaxContext ctx
+    )
     {
         if (
             ctx.TargetNode is not ClassDeclarationSyntax classDecl
@@ -243,7 +312,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         var finalKeyEnumName = keyEnumName ?? $"{className}Key";
         invalidReason ??= GetIdentifierValidationError(ns, className, finalKeyEnumName);
 
-        return new LocalizationTarget(
+        var target = new LocalizationTarget(
             ns,
             className,
             accessibility,
@@ -251,9 +320,9 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             scope ?? className,
             finalKeyEnumName,
             validateSiblings,
-            location,
             invalidReason
         );
+        return new LocalizationTargetWithLocation(target, location);
     }
 
     private static LocalizationTarget? ExtractMsBuildTarget(AnalyzerConfigOptionsProvider provider)
@@ -291,7 +360,6 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             finalScope,
             finalKeyEnum,
             validate,
-            null,
             GetIdentifierValidationError(finalNamespace, finalClass, finalKeyEnum)
         );
     }
@@ -335,28 +403,11 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         return new DiagnosticLocationInfo(lineSpan.Path, location.SourceSpan, lineSpan.Span);
     }
 
-    private static void GenerateForTarget(
-        SourceProductionContext spc,
+    private static List<JsonFileSnapshot> MatchPrimaryFiles(
         LocalizationTarget target,
-        ImmutableArray<JsonFileSnapshot> jsonFiles,
-        HashSet<string> validatedPrimaryPaths
+        ImmutableArray<JsonFileSnapshot> jsonFiles
     )
     {
-        var targetLocation = target.Location?.ToLocation() ?? Location.None;
-
-        if (string.IsNullOrEmpty(target.InvalidReason) is false)
-        {
-            spc.ReportDiagnostic(
-                Diagnostic.Create(
-                    DiagInvalidClassDeclaration,
-                    targetLocation,
-                    target.ClassName,
-                    target.InvalidReason
-                )
-            );
-            return;
-        }
-
         var normalizedTargetSuffix = target.SourceFile.Replace('\\', '/');
         var matches = new List<JsonFileSnapshot>();
         foreach (var f in jsonFiles)
@@ -375,7 +426,158 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                 matches.Add(f);
             }
         }
+        return matches;
+    }
 
+    private static List<GeneratedItem> CollectValidItems(
+        LocalizationTarget target,
+        JsonFileSnapshot primaryFile,
+        MinimalJsonFlattener.ParseResult parsed,
+        SourceProductionContext? diagnosticContext,
+        Dictionary<string, GeneratedItem>? primaryByRawKey
+    )
+    {
+        var primaryFileName = Path.GetFileName(primaryFile.Path);
+        var items = new List<GeneratedItem>(parsed.Entries.Count);
+        var usedMemberNames = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var entry in parsed.Entries)
+        {
+            var (identifier, formatSuffix) = ToCSharpIdentifier(entry.RawKey);
+            var keyLoc = CreateJsonLocation(primaryFile.Path, entry.KeySpan, entry.KeyLineSpan);
+
+            if (
+                ReservedMemberNames.Contains(formatSuffix)
+                || string.Equals(formatSuffix, target.ClassName, StringComparison.Ordinal)
+                || usedMemberNames.Contains(formatSuffix)
+            )
+            {
+                diagnosticContext?.ReportDiagnostic(
+                    Diagnostic.Create(DiagDuplicateIdentifier, keyLoc, entry.RawKey, identifier)
+                );
+                continue;
+            }
+
+            var placeholders = ExtractPlaceholders(entry.Value, out var invalidPlaceholderDetail);
+            if (invalidPlaceholderDetail is not null)
+            {
+                var valLoc = CreateJsonLocation(
+                    primaryFile.Path,
+                    entry.ValueSpan,
+                    entry.ValueLineSpan
+                );
+                diagnosticContext?.ReportDiagnostic(
+                    Diagnostic.Create(
+                        DiagInvalidPlaceholder,
+                        valLoc,
+                        entry.RawKey,
+                        primaryFileName,
+                        invalidPlaceholderDetail,
+                        MaxPlaceholderCount - 1
+                    )
+                );
+                continue;
+            }
+
+            string? formatMethodName = null;
+            if (placeholders.Count > 0)
+            {
+                formatMethodName = $"Format_{formatSuffix}";
+                if (
+                    ReservedMemberNames.Contains(formatMethodName)
+                    || string.Equals(formatMethodName, target.ClassName, StringComparison.Ordinal)
+                    || usedMemberNames.Contains(formatMethodName)
+                )
+                {
+                    diagnosticContext?.ReportDiagnostic(
+                        Diagnostic.Create(
+                            DiagDuplicateIdentifier,
+                            keyLoc,
+                            entry.RawKey,
+                            formatMethodName
+                        )
+                    );
+                    continue;
+                }
+            }
+
+            usedMemberNames.Add(formatSuffix);
+            if (formatMethodName is not null)
+                usedMemberNames.Add(formatMethodName);
+
+            var item = new GeneratedItem(
+                entry.RawKey,
+                identifier,
+                formatSuffix,
+                entry.Value,
+                placeholders
+            );
+            items.Add(item);
+            if (primaryByRawKey is not null)
+                primaryByRawKey[entry.RawKey] = item;
+        }
+
+        return items;
+    }
+
+    private static void EmitSourceForTarget(
+        SourceProductionContext spc,
+        LocalizationTarget target,
+        ImmutableArray<JsonFileSnapshot> jsonFiles
+    )
+    {
+        if (string.IsNullOrEmpty(target.InvalidReason) is false)
+            return;
+
+        var matches = MatchPrimaryFiles(target, jsonFiles);
+        if (matches.Count == 0)
+            return;
+
+        var primaryFile = matches[0];
+        var parsed = MinimalJsonFlattener.Parse(primaryFile.Content);
+        if (parsed.Succeed is false)
+            return;
+
+        var items = CollectValidItems(
+            target,
+            primaryFile,
+            parsed,
+            diagnosticContext: null,
+            primaryByRawKey: null
+        );
+
+        // 输出强类型 C# 源码
+        var source = EmitCSharpSource(target, items);
+        var hintPrefix = string.IsNullOrEmpty(target.Namespace)
+            ? target.ClassName
+            : $"{target.Namespace}.{target.ClassName}";
+        spc.AddSource($"{hintPrefix}.Localization.g.cs", SourceText.From(source, Encoding.UTF8));
+    }
+
+    private static void ReportDiagnosticsForTarget(
+        SourceProductionContext spc,
+        LocalizationTargetWithLocation targetWithLocation,
+        ImmutableArray<JsonFileSnapshot> jsonFiles,
+        HashSet<string> validatedPrimaryPaths
+    )
+    {
+        var target = targetWithLocation.Target;
+        var targetLocation = targetWithLocation.Location?.ToLocation() ?? Location.None;
+
+        if (string.IsNullOrEmpty(target.InvalidReason) is false)
+        {
+            spc.ReportDiagnostic(
+                Diagnostic.Create(
+                    DiagInvalidClassDeclaration,
+                    targetLocation,
+                    target.ClassName,
+                    target.InvalidReason
+                )
+            );
+            return;
+        }
+
+        var matches = MatchPrimaryFiles(target, jsonFiles);
         if (matches.Count == 0)
         {
             spc.ReportDiagnostic(
@@ -424,72 +626,14 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             return;
         }
 
-        // 整理主语言所有词条并检验标识符唯一性, 保留名冲突与占位符范围
-        var items = new List<GeneratedItem>(parsed.Entries.Count);
-        var usedIdentifiers = new HashSet<string>(StringComparer.Ordinal);
         var primaryByRawKey = new Dictionary<string, GeneratedItem>(StringComparer.Ordinal);
-
-        foreach (var entry in parsed.Entries)
-        {
-            var (identifier, formatSuffix) = ToCSharpIdentifier(entry.RawKey);
-            var keyLoc = CreateJsonLocation(primaryFile.Path, entry.KeySpan, entry.KeyLineSpan);
-
-            if (
-                ReservedMemberNames.Contains(formatSuffix)
-                || string.Equals(formatSuffix, target.ClassName, StringComparison.Ordinal)
-                || usedIdentifiers.Add(identifier) is false
-            )
-            {
-                spc.ReportDiagnostic(
-                    Diagnostic.Create(DiagDuplicateIdentifier, keyLoc, entry.RawKey, identifier)
-                );
-                continue;
-            }
-
-            var placeholders = ExtractPlaceholders(entry.Value, out var invalidPlaceholder);
-            if (invalidPlaceholder.HasValue)
-            {
-                var valLoc = CreateJsonLocation(
-                    primaryFile.Path,
-                    entry.ValueSpan,
-                    entry.ValueLineSpan
-                );
-                spc.ReportDiagnostic(
-                    Diagnostic.Create(
-                        DiagInvalidPlaceholder,
-                        valLoc,
-                        entry.RawKey,
-                        primaryFileName,
-                        invalidPlaceholder.Value,
-                        MaxPlaceholderCount - 1
-                    )
-                );
-                continue;
-            }
-
-            var item = new GeneratedItem(
-                entry.RawKey,
-                identifier,
-                formatSuffix,
-                entry.Value,
-                placeholders
-            );
-            items.Add(item);
-            primaryByRawKey[entry.RawKey] = item;
-        }
+        CollectValidItems(target, primaryFile, parsed, spc, primaryByRawKey);
 
         // 校验同目录下的附属语言 JSON 文件 (同一主文件只校验一次以避免重复诊断)
         if (target.ValidateSiblingFiles && validatedPrimaryPaths.Add(primaryFile.Path))
         {
             ValidateSiblingFiles(spc, primaryFile.Path, primaryByRawKey, jsonFiles);
         }
-
-        // 输出强类型 C# 源码
-        var source = EmitCSharpSource(target, items);
-        var hintPrefix = string.IsNullOrEmpty(target.Namespace)
-            ? target.ClassName
-            : $"{target.Namespace}.{target.ClassName}";
-        spc.AddSource($"{hintPrefix}.Localization.g.cs", SourceText.From(source, Encoding.UTF8));
     }
 
     private static Location CreateJsonLocation(
@@ -572,7 +716,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                     siblingEntry.Value,
                     out var invalidSiblingPlaceholder
                 );
-                if (invalidSiblingPlaceholder.HasValue)
+                if (invalidSiblingPlaceholder is not null)
                 {
                     spc.ReportDiagnostic(
                         Diagnostic.Create(
@@ -580,7 +724,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                             valLoc,
                             kv.Key,
                             fileName,
-                            invalidSiblingPlaceholder.Value,
+                            invalidSiblingPlaceholder,
                             MaxPlaceholderCount - 1
                         )
                     );
@@ -623,17 +767,31 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
     private static string EmitCSharpSource(LocalizationTarget target, List<GeneratedItem> items) =>
         LocalizationSourceWriter.Write(target, items);
 
-    internal static List<int> ExtractPlaceholders(string template, out int? invalidIndex)
+    internal static List<int> ExtractPlaceholders(string template, out string? invalidDetail)
     {
-        invalidIndex = null;
+        invalidDetail = null;
         var indexes = new SortedSet<int>();
         if (string.IsNullOrEmpty(template))
             return [];
 
+        if (ScanTemplateSegment(template, indexes, out invalidDetail) is false)
+            return [];
+
+        return indexes.ToList();
+    }
+
+    private static bool ScanTemplateSegment(
+        string template,
+        SortedSet<int> indexes,
+        out string? invalidDetail
+    )
+    {
+        invalidDetail = null;
         var i = 0;
         while (i < template.Length)
         {
-            if (template[i] == '{')
+            var ch = template[i];
+            if (ch == '{')
             {
                 if (i + 1 < template.Length && template[i + 1] == '{')
                 {
@@ -641,91 +799,290 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                     continue;
                 }
 
-                var start = i + 1;
-                var pos = start;
-                if (pos < template.Length && template[pos] == '-')
-                    pos++;
-                var digitStart = pos;
-                while (pos < template.Length && char.IsDigit(template[pos]))
-                    pos++;
-
                 if (
-                    pos > digitStart
-                    && pos < template.Length
-                    && (template[pos] == '}' || template[pos] == ':' || template[pos] == ',')
+                    TryScanPluralBlock(template, i, indexes, out var pluralEnd, out var pluralError)
                 )
                 {
-                    var token = template.Substring(start, pos - start);
-                    if (
-                        int.TryParse(
-                            token,
-                            NumberStyles.Integer,
-                            CultureInfo.InvariantCulture,
-                            out var idx
-                        )
-                    )
-                    {
-                        if (idx < 0 || idx >= MaxPlaceholderCount)
-                        {
-                            invalidIndex = idx;
-                            return [];
-                        }
-                        indexes.Add(idx);
-                    }
-                    else
-                    {
-                        // 溢出 int 范围的大整数占位符
-                        invalidIndex = MaxPlaceholderCount;
-                        return [];
-                    }
-
-                    var isPlural = false;
-                    if (template[pos] == ',')
-                    {
-                        var pluralStart = pos + 1;
-                        while (
-                            pluralStart < template.Length
-                            && char.IsWhiteSpace(template[pluralStart])
-                        )
-                            pluralStart++;
-                        var pluralEnd = pluralStart;
-                        while (pluralEnd < template.Length && char.IsLetter(template[pluralEnd]))
-                            pluralEnd++;
-                        isPlural = string.Equals(
-                            template.Substring(pluralStart, pluralEnd - pluralStart),
-                            "plural",
-                            StringComparison.OrdinalIgnoreCase
-                        );
-                    }
-
-                    if (isPlural is false)
-                    {
-                        var placeholderEnd = pos;
-                        while (placeholderEnd < template.Length && template[placeholderEnd] != '}')
-                            placeholderEnd++;
-
-                        if (placeholderEnd >= template.Length)
-                        {
-                            invalidIndex = MaxPlaceholderCount;
-                            return [];
-                        }
-                    }
+                    i = pluralEnd + 1;
+                    continue;
                 }
-                else if (pos > digitStart && pos >= template.Length)
+
+                if (pluralError is not null)
                 {
-                    invalidIndex = MaxPlaceholderCount;
-                    return [];
+                    invalidDetail = pluralError;
+                    return false;
                 }
+
+                if (
+                    TryScanStandardPlaceholder(
+                        template,
+                        i,
+                        indexes,
+                        out var placeholderEnd,
+                        out var placeholderError
+                    )
+                )
+                {
+                    i = placeholderEnd + 1;
+                    continue;
+                }
+
+                invalidDetail = placeholderError ?? "{";
+                return false;
             }
-            else if (template[i] == '}' && i + 1 < template.Length && template[i + 1] == '}')
+
+            if (ch == '}')
             {
-                i += 2;
-                continue;
+                if (i + 1 < template.Length && template[i + 1] == '}')
+                {
+                    i += 2;
+                    continue;
+                }
+
+                invalidDetail = "}";
+                return false;
             }
+
             i++;
         }
 
-        return indexes.ToList();
+        return true;
+    }
+
+    private static bool TryScanStandardPlaceholder(
+        string template,
+        int startBrace,
+        SortedSet<int> indexes,
+        out int closingBrace,
+        out string? error
+    )
+    {
+        closingBrace = -1;
+        error = null;
+
+        var start = startBrace + 1;
+        var pos = start;
+        if (pos < template.Length && template[pos] == '-')
+            pos++;
+        var digitStart = pos;
+        while (pos < template.Length && char.IsDigit(template[pos]))
+            pos++;
+
+        if (pos == digitStart)
+        {
+            var previewEnd = template.IndexOf('}', start);
+            error =
+                previewEnd >= 0
+                    ? template.Substring(startBrace, previewEnd - startBrace + 1)
+                    : template.Substring(startBrace);
+            return false;
+        }
+
+        var token = template.Substring(start, pos - start);
+        if (
+            int.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out var idx)
+                is false
+            || idx < 0
+            || idx >= MaxPlaceholderCount
+        )
+        {
+            error = token;
+            return false;
+        }
+
+        // 标准 .NET 复合格式: {index[,alignment][:formatString]}
+        if (pos < template.Length && template[pos] == ',')
+        {
+            pos++;
+            while (pos < template.Length && char.IsWhiteSpace(template[pos]))
+                pos++;
+            if (pos < template.Length && (template[pos] == '+' || template[pos] == '-'))
+                pos++;
+            var alignStart = pos;
+            while (pos < template.Length && char.IsDigit(template[pos]))
+                pos++;
+            if (pos == alignStart)
+            {
+                error = template.Substring(startBrace, Math.Min(24, template.Length - startBrace));
+                return false;
+            }
+            while (pos < template.Length && char.IsWhiteSpace(template[pos]))
+                pos++;
+        }
+
+        if (pos < template.Length && template[pos] == ':')
+        {
+            pos++;
+            while (pos < template.Length && template[pos] != '}')
+            {
+                if (template[pos] == '{')
+                {
+                    error = template.Substring(
+                        startBrace,
+                        Math.Min(24, template.Length - startBrace)
+                    );
+                    return false;
+                }
+                pos++;
+            }
+        }
+
+        if (pos >= template.Length || template[pos] != '}')
+        {
+            error = template.Substring(startBrace);
+            return false;
+        }
+
+        indexes.Add(idx);
+        closingBrace = pos;
+        return true;
+    }
+
+    private static bool TryScanPluralBlock(
+        string text,
+        int startBrace,
+        SortedSet<int> indexes,
+        out int closingBrace,
+        out string? error
+    )
+    {
+        closingBrace = -1;
+        error = null;
+
+        var comma1 = text.IndexOf(',', startBrace + 1);
+        if (comma1 < 0)
+            return false;
+
+        var idxToken = text.Substring(startBrace + 1, comma1 - startBrace - 1).Trim();
+        if (string.IsNullOrEmpty(idxToken))
+            return false;
+
+        var comma2 = text.IndexOf(',', comma1 + 1);
+        if (comma2 < 0)
+            return false;
+
+        var kindToken = text.Substring(comma1 + 1, comma2 - comma1 - 1).Trim();
+        if (string.Equals(kindToken, "plural", StringComparison.OrdinalIgnoreCase) is false)
+            return false;
+
+        if (
+            int.TryParse(
+                idxToken,
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out var argIndex
+            )
+                is false
+            || argIndex < 0
+            || argIndex >= MaxPlaceholderCount
+        )
+        {
+            error = idxToken;
+            return false;
+        }
+
+        indexes.Add(argIndex);
+        var pos = comma2 + 1;
+        var caseCount = 0;
+
+        while (pos < text.Length)
+        {
+            while (pos < text.Length && char.IsWhiteSpace(text[pos]))
+                pos++;
+
+            if (pos < text.Length && text[pos] == '}')
+            {
+                if (caseCount == 0)
+                {
+                    error = text.Substring(startBrace, pos - startBrace + 1);
+                    return false;
+                }
+                closingBrace = pos;
+                return true;
+            }
+
+            var selStart = pos;
+            while (
+                pos < text.Length
+                && text[pos] != '{'
+                && text[pos] != '}'
+                && char.IsWhiteSpace(text[pos]) is false
+            )
+                pos++;
+            var selector = text.Substring(selStart, pos - selStart).Trim();
+
+            while (pos < text.Length && char.IsWhiteSpace(text[pos]))
+                pos++;
+
+            if (pos >= text.Length || text[pos] != '{' || string.IsNullOrEmpty(selector))
+            {
+                error = text.Substring(startBrace, Math.Min(32, text.Length - startBrace));
+                return false;
+            }
+
+            pos++;
+            var bodyStart = pos;
+            var depth = 1;
+            var escapedBraceBalance = 0;
+            while (pos < text.Length && depth > 0)
+            {
+                if (text[pos] == '{')
+                {
+                    if (pos + 1 < text.Length && text[pos + 1] == '{')
+                    {
+                        escapedBraceBalance++;
+                        pos += 2;
+                        continue;
+                    }
+                    depth++;
+                    pos++;
+                }
+                else if (text[pos] == '}')
+                {
+                    if (depth > 1)
+                    {
+                        depth--;
+                        pos++;
+                    }
+                    else if (
+                        escapedBraceBalance > 0
+                        && pos + 1 < text.Length
+                        && text[pos + 1] == '}'
+                    )
+                    {
+                        escapedBraceBalance--;
+                        pos += 2;
+                    }
+                    else
+                    {
+                        depth--;
+                        pos++;
+                    }
+                }
+                else
+                {
+                    pos++;
+                }
+            }
+
+            if (depth != 0)
+            {
+                error = text.Substring(startBrace, Math.Min(32, text.Length - startBrace));
+                return false;
+            }
+
+            var body = text.Substring(bodyStart, pos - bodyStart - 1);
+            if (ScanTemplateSegment(body, indexes, out var bodyError) is false)
+            {
+                error = bodyError;
+                return false;
+            }
+
+            caseCount++;
+        }
+
+        error = text.Substring(startBrace, Math.Min(32, text.Length - startBrace));
+        return false;
     }
 
     private static (string Identifier, string FormatSuffix) ToCSharpIdentifier(string rawKey)
@@ -855,6 +1212,45 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         }
     }
 
+    internal sealed class LocalizationTargetWithLocation
+        : IEquatable<LocalizationTargetWithLocation>
+    {
+        public LocalizationTarget Target { get; }
+        public DiagnosticLocationInfo? Location { get; }
+
+        public LocalizationTargetWithLocation(
+            LocalizationTarget target,
+            DiagnosticLocationInfo? location
+        )
+        {
+            Target = target;
+            Location = location;
+        }
+
+        public bool Equals(LocalizationTargetWithLocation? other)
+        {
+            if (other is null)
+                return false;
+            if (ReferenceEquals(this, other))
+                return true;
+
+            return Target.Equals(other.Target) && Equals(Location, other.Location);
+        }
+
+        public override bool Equals(object? obj) =>
+            obj is LocalizationTargetWithLocation other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var hash = Target.GetHashCode();
+                hash = (hash * 397) ^ (Location is null ? 0 : Location.GetHashCode());
+                return hash;
+            }
+        }
+    }
+
     internal sealed class LocalizationTarget : IEquatable<LocalizationTarget>
     {
         public string Namespace { get; }
@@ -864,7 +1260,6 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         public string Scope { get; }
         public string KeyEnumName { get; }
         public bool ValidateSiblingFiles { get; }
-        public DiagnosticLocationInfo? Location { get; }
         public string? InvalidReason { get; }
 
         public LocalizationTarget(
@@ -875,7 +1270,6 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             string scope,
             string keyEnumName,
             bool validateSiblingFiles,
-            DiagnosticLocationInfo? location,
             string? invalidReason
         )
         {
@@ -886,7 +1280,6 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             Scope = scope;
             KeyEnumName = keyEnumName;
             ValidateSiblingFiles = validateSiblingFiles;
-            Location = location;
             InvalidReason = invalidReason;
         }
 
@@ -904,7 +1297,6 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                 && string.Equals(Scope, other.Scope, StringComparison.Ordinal)
                 && string.Equals(KeyEnumName, other.KeyEnumName, StringComparison.Ordinal)
                 && ValidateSiblingFiles == other.ValidateSiblingFiles
-                && Equals(Location, other.Location)
                 && string.Equals(InvalidReason, other.InvalidReason, StringComparison.Ordinal);
         }
 
@@ -922,7 +1314,6 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                 hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(Scope);
                 hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(KeyEnumName);
                 hash = (hash * 397) ^ ValidateSiblingFiles.GetHashCode();
-                hash = (hash * 397) ^ (Location is null ? 0 : Location.GetHashCode());
                 hash =
                     (hash * 397)
                     ^ (

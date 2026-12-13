@@ -345,7 +345,7 @@ public class LocalizationRuntimeTests
     }
 
     [TestMethod]
-    public void DefaultTextFormatter_EscapedBracesLiteralHashAndClrdRules_ShouldWork()
+    public void DefaultTextFormatter_EscapedBracesLiteralHashAndCldrRules_ShouldWork()
     {
         var formatter = DefaultTextFormatter.Instance;
         Assert.AreEqual(
@@ -603,6 +603,294 @@ public class LocalizationRuntimeTests
         LocalizationBehavior.SetAutoFlowDirection(control, false);
         LocalizationBehavior.SetAutoFlowDirection(control, true);
         Assert.AreEqual(FlowDirection.LeftToRight, control.FlowDirection);
+    }
+
+    [TestMethod]
+    public void ScopeReload_ShouldNotifyByDefaultAndSupportSilentOverload()
+    {
+        var manager = new LocalizationManager();
+        var provider = new MemoryLocalizationProvider("ReloadScope").AddLanguage(
+            new LanguageMetadata("zh-Hans", "简体中文"),
+            new Dictionary<string, string> { ["Title"] = "旧标题" }
+        );
+        manager.RegisterProvider(provider, notify: false);
+        var scope = manager.GetScope("ReloadScope");
+
+        var observed = new List<string>();
+        using var sub = scope
+            .Observe("Title", "fallback")
+            .Subscribe(new SimpleObserver<string>(observed.Add));
+
+        provider.AddLanguage(
+            new LanguageMetadata("zh-Hans", "简体中文"),
+            new Dictionary<string, string> { ["Title"] = "静默标题" }
+        );
+        scope.Reload(notify: false);
+        Assert.AreEqual("静默标题", scope.Get("Title", "fallback"));
+        Assert.HasCount(1, observed);
+
+        provider.AddLanguage(
+            new LanguageMetadata("zh-Hans", "简体中文"),
+            new Dictionary<string, string> { ["Title"] = "新标题" }
+        );
+        scope.Reload();
+        Assert.HasCount(2, observed);
+        Assert.AreEqual("新标题", observed[1]);
+    }
+
+    [TestMethod]
+    public void AvailableLanguages_ShouldPreferHigherProviderPriorityDeterministically()
+    {
+        var manager = new LocalizationManager();
+        var lowPriority = new MemoryLocalizationProvider("ScopeA", priority: 10).AddLanguage(
+            new LanguageMetadata("en-US", "Low English", isRightToLeft: false, isExternal: true),
+            new Dictionary<string, string> { ["A"] = "1" }
+        );
+        var highPriority = new MemoryLocalizationProvider("ScopeA", priority: 100).AddLanguage(
+            new LanguageMetadata("en-US", "High English", isRightToLeft: true, isExternal: false),
+            new Dictionary<string, string> { ["A"] = "2" }
+        );
+        manager.RegisterProvider(lowPriority);
+        manager.RegisterProvider(highPriority);
+        manager.SetCulture("en-US");
+
+        var meta = manager.GetAvailableLanguages().Single(l => l.CultureCode == "en-US");
+        Assert.AreEqual("High English", meta.NativeName);
+        Assert.IsTrue(meta.IsRightToLeft);
+        Assert.AreEqual("High English", manager.CurrentLanguageMetadata?.NativeName);
+    }
+
+    [TestMethod]
+    public void SetCulture_OutOfOrderAsyncDispatch_ShouldDropStaleNotifications()
+    {
+        var dispatcher = new QueuedLocalizationDispatcher();
+        var manager = new LocalizationManager { Dispatcher = dispatcher };
+        manager.RegisterProvider(
+            new MemoryLocalizationProvider("OrderScope")
+                .AddLanguage(
+                    new LanguageMetadata("en-US", "English", isRightToLeft: false),
+                    new Dictionary<string, string> { ["Lang"] = "en" }
+                )
+                .AddLanguage(
+                    new LanguageMetadata("ar-SA", "العربية", isRightToLeft: true),
+                    new Dictionary<string, string> { ["Lang"] = "ar" }
+                )
+        );
+        dispatcher.DrainFifo();
+
+        var received = new List<CultureChangedEventArgs>();
+        manager.CultureChanged += (_, e) => received.Add(e);
+
+        manager.SetCulture("en-US");
+        manager.SetCulture("ar-SA");
+
+        // 模拟 UI 线程乱序执行: 先执行后投递的 ar-SA, 再执行先投递的 en-US
+        dispatcher.DrainLifo();
+
+        Assert.HasCount(1, received);
+        Assert.AreEqual("ar-SA", received[0].NewCultureCode);
+        Assert.IsTrue(received[0].Metadata?.IsRightToLeft);
+    }
+
+    [TestMethod]
+    public void BuildFallbackChain_NeutralEnglishJapaneseAndTraditionalChinese_ShouldResolveConsistently()
+    {
+        var manager = new LocalizationManager { DefaultFallbackCulture = "zh-Hans" };
+
+        var enChain = manager.BuildFallbackChain("en", includeDefault: true);
+        Assert.AreEqual("en", enChain[0]);
+        Assert.AreEqual("en-US", enChain[1]);
+
+        var jaChain = manager.BuildFallbackChain("ja", includeDefault: true);
+        Assert.AreEqual("ja", jaChain[0]);
+        Assert.AreEqual("ja-JP", jaChain[1]);
+
+        var zhHantTwChain = manager.BuildFallbackChain("zh-Hant-TW", includeDefault: true);
+        Assert.IsTrue(
+            zhHantTwChain.IndexOf("zh-Hant") < zhHantTwChain.IndexOf("zh-Hans")
+                && zhHantTwChain.IndexOf("zh-Hans") < zhHantTwChain.IndexOf("zh")
+        );
+    }
+
+    [TestMethod]
+    public void CultureChangedSubscriberException_ShouldReportErrorWithoutBlockingOtherSubscribers()
+    {
+        var manager = new LocalizationManager();
+        var errors = new List<LocalizationErrorEventArgs>();
+        manager.ErrorOccurred += (_, e) => errors.Add(e);
+
+        var secondInvoked = false;
+        manager.CultureChanged += (_, _) => throw new InvalidOperationException("boom");
+        manager.CultureChanged += (_, _) => secondInvoked = true;
+
+        manager.SetCulture("en-US");
+
+        Assert.IsTrue(secondInvoked);
+        Assert.IsTrue(errors.Any(e => e.Source == nameof(LocalizationManager.CultureChanged)));
+    }
+
+    [TestMethod]
+    public void EmbeddedJsonProvider_WithResourcePrefix_ShouldFilterMatchingResourcesOnly()
+    {
+        var manager = new LocalizationManager();
+        var errors = new List<LocalizationErrorEventArgs>();
+        manager.ErrorOccurred += (_, e) => errors.Add(e);
+
+        var provider = manager.RegisterEmbeddedJsonResources(
+            typeof(TestLang).Assembly,
+            scope: "FilteredScope",
+            resourcePrefix: ".Lang."
+        );
+        Assert.IsNotEmpty(provider.DiscoverLanguages());
+        Assert.IsEmpty(errors);
+
+        var emptyProvider = new EmbeddedJsonLocalizationProvider(
+            typeof(TestLang).Assembly,
+            scope: "NonMatchingScope",
+            resourcePrefix: ".DoesNotExist."
+        );
+        Assert.IsEmpty(emptyProvider.DiscoverLanguages());
+    }
+
+    [TestMethod]
+    public void FileSystemProvider_DisposeDuringInFlightCallback_ShouldWaitAndNotInvokeAfterDispose()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocDisposeTest_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var filePath = Path.Combine(tempDir, "en-US.json");
+            File.WriteAllText(filePath, """{ "Title": "v1" }""");
+
+            using var entered = new ManualResetEventSlim(false);
+            using var release = new ManualResetEventSlim(false);
+            var callbackCompleted = 0;
+            var invokedAfterDispose = 0;
+            var disposedFlag = 0;
+
+            var provider = new FileSystemJsonLocalizationProvider(
+                tempDir,
+                "DisposeScope",
+                enableHotReload: true,
+                onExternalChanged: () =>
+                {
+                    if (Volatile.Read(ref disposedFlag) != 0)
+                        Interlocked.Increment(ref invokedAfterDispose);
+                    entered.Set();
+                    release.Wait(TimeSpan.FromSeconds(5));
+                    Interlocked.Increment(ref callbackCompleted);
+                },
+                debounceMilliseconds: 20
+            );
+
+            File.WriteAllText(filePath, """{ "Title": "v2" }""");
+            Assert.IsTrue(entered.Wait(TimeSpan.FromSeconds(5)));
+
+            var disposeTask = Task.Run(() =>
+            {
+                provider.Dispose();
+                Volatile.Write(ref disposedFlag, 1);
+            });
+
+            Thread.Sleep(50);
+            Assert.IsFalse(
+                disposeTask.IsCompleted,
+                "Dispose should wait for in-flight hot-reload callback."
+            );
+
+            release.Set();
+            Assert.IsTrue(disposeTask.Wait(TimeSpan.FromSeconds(5)));
+            Assert.AreEqual(1, Volatile.Read(ref callbackCompleted));
+            Assert.AreEqual(0, Volatile.Read(ref invokedAfterDispose));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, true);
+        }
+    }
+
+    [TestMethod]
+    public void HotReload_WhenMetadataChanges_ShouldNotifyManagerCultureChanged()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocMetaTest_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var filePath = Path.Combine(tempDir, "ar-SA.json");
+            File.WriteAllText(
+                filePath,
+                """
+                {
+                  "$meta": { "code": "ar-SA", "nativeName": "العربية", "isRtl": false },
+                  "Greeting": "مرحبا"
+                }
+                """
+            );
+
+            var manager = new LocalizationManager();
+            using var provider = manager.RegisterDirectory(
+                "MetaScope",
+                tempDir,
+                priority: 100,
+                enableHotReload: true
+            );
+            manager.SetCulture("ar-SA");
+            Assert.IsFalse(manager.CurrentLanguageMetadata?.IsRightToLeft ?? true);
+
+            using var managerNotified = new ManualResetEventSlim(false);
+            CultureChangedEventArgs? capturedArgs = null;
+            manager.CultureChanged += (_, e) =>
+            {
+                capturedArgs = e;
+                managerNotified.Set();
+            };
+
+            File.WriteAllText(
+                filePath,
+                """
+                {
+                  "$meta": { "code": "ar-SA", "nativeName": "العربية", "isRtl": true },
+                  "Greeting": "مرحبا"
+                }
+                """
+            );
+
+            Assert.IsTrue(
+                managerNotified.Wait(TimeSpan.FromSeconds(5)),
+                "Expected Manager.CultureChanged when hot-reload modifies $meta.isRtl."
+            );
+            Assert.IsTrue(capturedArgs?.Metadata?.IsRightToLeft);
+            Assert.IsTrue(manager.CurrentLanguageMetadata?.IsRightToLeft);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, true);
+        }
+    }
+
+    private sealed class QueuedLocalizationDispatcher : ILocalizationDispatcher
+    {
+        private readonly List<Action> _actions = [];
+
+        public void Dispatch(Action action) => _actions.Add(action);
+
+        public void DrainFifo()
+        {
+            var snapshot = _actions.ToArray();
+            _actions.Clear();
+            foreach (var action in snapshot)
+                action();
+        }
+
+        public void DrainLifo()
+        {
+            var snapshot = _actions.ToArray();
+            _actions.Clear();
+            for (var i = snapshot.Length - 1; i >= 0; i--)
+                snapshot[i]();
+        }
     }
 
     private sealed class UppercaseTextFormatter : ITextFormatter

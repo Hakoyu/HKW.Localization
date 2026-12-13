@@ -269,6 +269,17 @@ internal static class MinimalJsonFlattener
                 }
 
                 var (key, keySpan) = ReadStringWithSpan();
+                if (
+                    (isRoot && string.Equals(key, "$meta", StringComparison.Ordinal)) is false
+                    && string.IsNullOrEmpty(key)
+                )
+                {
+                    throw new JsonParseException(
+                        $"Localization JSON key cannot be empty at position {keySpan.Start}.",
+                        keySpan
+                    );
+                }
+
                 if (objectKeys.Add(key) is false)
                 {
                     var duplicateKey = string.IsNullOrEmpty(prefix) ? key : $"{prefix}.{key}";

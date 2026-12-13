@@ -123,6 +123,169 @@ public sealed class AvaloniaHeadlessIntegrationTests
         Dispatcher.UIThread.Invoke(() => window!.Close());
     }
 
+    [TestMethod]
+    public void AxamlRuntimeLoader_TrExtensionTypedExtensionAndAutoFlowDirection_ShouldBindAndHotSwitch()
+    {
+        var previousCulture = LocalizationManager.Default.CurrentCultureCode;
+        var provider = new Providers.MemoryLocalizationProvider(TestLang.ScopeName, priority: 200)
+            .AddLanguage(
+                new LanguageMetadata("zh-Hans", "简体中文", isRightToLeft: false),
+                new Dictionary<string, string>
+                {
+                    ["Common.Save"] = "保存",
+                    ["Common.Summary"] = "成功 {0} / 失败 {1}",
+                }
+            )
+            .AddLanguage(
+                new LanguageMetadata("ar-SA", "العربية", isRightToLeft: true),
+                new Dictionary<string, string>
+                {
+                    ["Common.Save"] = "حفظ",
+                    ["Common.Summary"] = "نجاح {0} / فشل {1}",
+                }
+            );
+        LocalizationManager.Default.RegisterProvider(provider);
+        AvaloniaLocalizationHost.Initialize(LocalizationManager.Default);
+        LocalizationManager.Default.SetCulture("zh-Hans", forceReload: true);
+
+        try
+        {
+            const string xaml = """
+                <StackPanel xmlns="https://github.com/avaloniaui"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                            xmlns:loc="clr-namespace:HKW.Localization.Avalonia.Extensions;assembly=HKW.Localization.Avalonia"
+                            xmlns:beh="clr-namespace:HKW.Localization.Avalonia;assembly=HKW.Localization.Avalonia"
+                            xmlns:tests="clr-namespace:HKW.Localization.Tests;assembly=HKW.Localization.Tests"
+                            beh:LocalizationBehavior.AutoFlowDirection="True">
+                  <TextBlock x:Name="EnumText" Text="{loc:Tr {x:Static tests:TestLangKey.Common_Save}}" />
+                  <TextBlock x:Name="TypedText" Text="{tests:TestTr Common_Save}" />
+                  <TextBlock x:Name="StaticAndDynamicArgText"
+                             Text="{loc:Tr Common.Summary, Scope=TestApp, Arg0={Binding OkCount}, Arg1=9}" />
+                </StackPanel>
+                """;
+
+            Window? window = null;
+            StackPanel? panel = null;
+            TextBlock? enumText = null;
+            TextBlock? typedText = null;
+            TextBlock? argText = null;
+
+            Dispatcher.UIThread.Invoke(() =>
+            {
+                panel = AvaloniaRuntimeXamlLoader.Parse<StackPanel>(xaml);
+                panel.DataContext = new SampleViewModel { OkCount = 3 };
+                enumText = panel.FindControl<TextBlock>("EnumText");
+                typedText = panel.FindControl<TextBlock>("TypedText");
+                argText = panel.FindControl<TextBlock>("StaticAndDynamicArgText");
+                window = new Window { Content = panel };
+                window.Show();
+            });
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.AreEqual(FlowDirection.LeftToRight, panel!.FlowDirection);
+            Assert.AreEqual("保存", enumText!.Text);
+            Assert.AreEqual("保存", typedText!.Text);
+            Assert.AreEqual("成功 3 / 失败 9", argText!.Text);
+
+            LocalizationManager.Default.SetCulture("ar-SA");
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.AreEqual(FlowDirection.RightToLeft, panel.FlowDirection);
+            Assert.AreEqual("حفظ", enumText.Text);
+            Assert.AreEqual("حفظ", typedText.Text);
+            Assert.AreEqual("نجاح 3 / فشل 9", argText.Text);
+
+            Dispatcher.UIThread.Invoke(() => window!.Close());
+        }
+        finally
+        {
+            LocalizationManager.Default.UnregisterProvider(provider);
+            LocalizationManager.Default.SetCulture(previousCulture, forceReload: true);
+        }
+    }
+
+    [TestMethod]
+    public void LocalizationBehavior_HotReloadModifyingRtlMetadata_ShouldUpdateFlowDirection()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocRtlHot_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var filePath = Path.Combine(tempDir, "ar-SA.json");
+            File.WriteAllText(
+                filePath,
+                """
+                {
+                  "$meta": { "code": "ar-SA", "nativeName": "العربية", "isRtl": false },
+                  "Title": "A"
+                }
+                """
+            );
+
+            var manager = new LocalizationManager();
+            using var provider = manager.RegisterDirectory(
+                "RtlHotScope",
+                tempDir,
+                priority: 100,
+                enableHotReload: true
+            );
+            manager.SetCulture("ar-SA");
+            AvaloniaLocalizationHost.Initialize(manager);
+
+            Window? window = null;
+            Border? border = null;
+            Dispatcher.UIThread.Invoke(() =>
+            {
+                border = new Border();
+                window = new Window { Content = border };
+                LocalizationBehavior.SetManager(border, manager);
+                LocalizationBehavior.SetAutoFlowDirection(border, true);
+                window.Show();
+            });
+            Dispatcher.UIThread.RunJobs();
+            Assert.AreEqual(FlowDirection.LeftToRight, border!.FlowDirection);
+
+            using var updated = new ManualResetEventSlim(false);
+            manager.CultureChanged += (_, _) => updated.Set();
+
+            File.WriteAllText(
+                filePath,
+                """
+                {
+                  "$meta": { "code": "ar-SA", "nativeName": "العربية", "isRtl": true },
+                  "Title": "A"
+                }
+                """
+            );
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (updated.IsSet is false && DateTime.UtcNow < deadline)
+            {
+                Dispatcher.UIThread.RunJobs();
+                Thread.Sleep(25);
+            }
+
+            Assert.IsTrue(
+                updated.IsSet,
+                "Expected Manager.CultureChanged after hot-reload modifies $meta.isRtl."
+            );
+            Dispatcher.UIThread.RunJobs();
+            Assert.AreEqual(FlowDirection.RightToLeft, border.FlowDirection);
+
+            Dispatcher.UIThread.Invoke(() => window!.Close());
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, true);
+        }
+    }
+
+    private sealed class SampleViewModel
+    {
+        public int OkCount { get; set; }
+    }
+
     private sealed class HeadlessTestApplication : Application
     {
         public override void Initialize()

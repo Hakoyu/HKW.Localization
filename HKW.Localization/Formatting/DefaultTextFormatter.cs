@@ -72,9 +72,12 @@ public sealed class DefaultTextFormatter : ITextFormatter
 
         try
         {
-            var processed = template.Contains("plural", StringComparison.OrdinalIgnoreCase)
-                ? ExpandPluralBlocks(template, culture, safeArgs)
-                : template;
+            var processed =
+                template.IndexOf('{') >= 0
+                && template.IndexOf(',') >= 0
+                && template.IndexOf("plural", StringComparison.OrdinalIgnoreCase) >= 0
+                    ? ExpandPluralBlocks(template, culture, safeArgs)
+                    : template;
 
             formatted = string.Format(culture, processed, safeArgs);
             return true;
@@ -118,7 +121,11 @@ public sealed class DefaultTextFormatter : ITextFormatter
                         culture
                     );
                     var expanded = ReplaceHashPlaceholder(selected, argIndex);
-                    if (expanded.Contains("plural", StringComparison.OrdinalIgnoreCase))
+                    if (
+                        expanded.IndexOf('{') >= 0
+                        && expanded.IndexOf(',') >= 0
+                        && expanded.IndexOf("plural", StringComparison.OrdinalIgnoreCase) >= 0
+                    )
                         expanded = ExpandPluralBlocks(expanded, culture, args);
                     sb.Append(expanded);
                     i = endIdx + 1;

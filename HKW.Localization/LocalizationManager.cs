@@ -31,6 +31,7 @@ public sealed class LocalizationManager
     private CultureInfo _currentCultureInfo = TryGetCultureInfo("zh-Hans");
     private LanguageMetadata? _currentLanguageMetadata;
     private string _defaultFallbackCulture = "zh-Hans";
+    private long _cultureVersion;
     private ITextFormatter _formatter = DefaultTextFormatter.Instance;
     private ILocalizationDispatcher? _dispatcher;
 
@@ -157,9 +158,11 @@ public sealed class LocalizationManager
 
         var scope = GetOrCreateInternalScope(provider.Scope);
         scope.AddProvider(provider);
-        RefreshCurrentLanguageMetadata();
+        var metadataChanged = RefreshCurrentLanguageMetadataWithChangeDetection(out var metadata);
         if (notify)
-            scope.NotifyAfterSnapshotChange();
+            scope.NotifyAfterSnapshotChange(notifyManager: metadataChanged, metadata);
+        else if (metadataChanged)
+            NotifyManagerMetadataChanged(metadata);
     }
 
     /// <summary>
@@ -181,8 +184,8 @@ public sealed class LocalizationManager
         if (provider is ILocalizationErrorSource errorSource)
             errorSource.SetErrorReporter(null);
 
-        RefreshCurrentLanguageMetadata();
-        scope.NotifyAfterSnapshotChange();
+        var metadataChanged = RefreshCurrentLanguageMetadataWithChangeDetection(out var metadata);
+        scope.NotifyAfterSnapshotChange(notifyManager: metadataChanged, metadata);
         return true;
     }
 
@@ -262,6 +265,7 @@ public sealed class LocalizationManager
         var resolvedCode = ResolveCultureCode(cultureCodeOrAuto);
         var cultureInfo = TryGetCultureInfo(resolvedCode);
         string oldCode;
+        long version;
 
         lock (_stateLock)
         {
@@ -274,6 +278,7 @@ public sealed class LocalizationManager
 
             _currentCultureCode = resolvedCode;
             _currentCultureInfo = cultureInfo;
+            version = Interlocked.Increment(ref _cultureVersion);
         }
 
         var metadata = RefreshCurrentLanguageMetadata(resolvedCode);
@@ -284,6 +289,9 @@ public sealed class LocalizationManager
 
         DispatchNotification(() =>
         {
+            if (Volatile.Read(ref _cultureVersion) != version)
+                return;
+
             foreach (var scope in _scopes.Values)
                 scope.RaiseCultureChanged(args);
             InvokeCultureChangedHandlers(CultureChanged, this, args, scopeName: string.Empty);
@@ -297,7 +305,7 @@ public sealed class LocalizationManager
     /// </summary>
     public void ReloadAllScopes()
     {
-        var (code, info) = GetCurrentCultureState();
+        var (code, info, version) = GetCurrentCultureStateWithVersion();
 
         foreach (var scope in _scopes.Values)
             scope.RebuildSnapshotFromManager(invalidateProviderCache: true);
@@ -307,6 +315,9 @@ public sealed class LocalizationManager
 
         DispatchNotification(() =>
         {
+            if (Volatile.Read(ref _cultureVersion) != version)
+                return;
+
             foreach (var scope in _scopes.Values)
                 scope.RaiseCultureChanged(args);
             InvokeCultureChangedHandlers(CultureChanged, this, args, scopeName: string.Empty);
@@ -427,6 +438,14 @@ public sealed class LocalizationManager
             currentMetaCode = parentCode;
         }
 
+        void AddDefaultRegionForNeutral(string candidate)
+        {
+            if (string.Equals(candidate, "en", StringComparison.OrdinalIgnoreCase))
+                AddIfNew("en-US");
+            else if (string.Equals(candidate, "ja", StringComparison.OrdinalIgnoreCase))
+                AddIfNew("ja-JP");
+        }
+
         // 中文区域特殊回退映射
         if (
             cultureCode.StartsWith("zh-TW", StringComparison.OrdinalIgnoreCase)
@@ -438,6 +457,7 @@ public sealed class LocalizationManager
             AddIfNew("zh-Hant");
             AddIfNew("zh-TW");
             AddIfNew("zh-Hans");
+            AddIfNew("zh");
         }
         else if (
             cultureCode.StartsWith("zh-CN", StringComparison.OrdinalIgnoreCase)
@@ -448,18 +468,20 @@ public sealed class LocalizationManager
         {
             AddIfNew("zh-Hans");
             AddIfNew("zh-CN");
+            AddIfNew("zh");
+        }
+        else
+        {
+            AddDefaultRegionForNeutral(cultureCode);
         }
 
-        // 标准父文化逐级截断 (如 ja-JP -> ja, en-GB -> en)
+        // 标准父文化逐级截断 (如 ja-JP -> ja -> ja-JP, en-GB -> en -> en-US)
         var dash = cultureCode.LastIndexOf('-');
         while (dash > 0)
         {
             var parent = cultureCode.Substring(0, dash);
             AddIfNew(parent);
-            if (string.Equals(parent, "en", StringComparison.OrdinalIgnoreCase))
-                AddIfNew("en-US");
-            else if (string.Equals(parent, "ja", StringComparison.OrdinalIgnoreCase))
-                AddIfNew("ja-JP");
+            AddDefaultRegionForNeutral(parent);
             dash = parent.LastIndexOf('-');
         }
 
@@ -473,6 +495,12 @@ public sealed class LocalizationManager
     {
         lock (_stateLock)
             return (_currentCultureCode, _currentCultureInfo);
+    }
+
+    internal (string Code, CultureInfo Info, long Version) GetCurrentCultureStateWithVersion()
+    {
+        lock (_stateLock)
+            return (_currentCultureCode, _currentCultureInfo, Volatile.Read(ref _cultureVersion));
     }
 
     internal void RaiseMissingKey(string scope, string cultureCode, string key, string fallback)
@@ -535,18 +563,98 @@ public sealed class LocalizationManager
         return metadata;
     }
 
+    internal bool RefreshCurrentLanguageMetadataWithChangeDetection(out LanguageMetadata? metadata)
+    {
+        var code = CurrentCultureCode;
+        metadata = FindLanguageMetadata(code);
+        var previous = Interlocked.Exchange(ref _currentLanguageMetadata, metadata);
+        return AreMetadataEqual(previous, metadata) is false;
+    }
+
+    internal void NotifyManagerMetadataChanged(LanguageMetadata? metadata)
+    {
+        var (code, info, version) = GetCurrentCultureStateWithVersion();
+        var args = new CultureChangedEventArgs(
+            code,
+            code,
+            info,
+            metadata ?? CurrentLanguageMetadata ?? FindLanguageMetadata(code)
+        );
+        DispatchNotification(() =>
+        {
+            if (Volatile.Read(ref _cultureVersion) != version)
+                return;
+
+            InvokeCultureChangedHandlers(CultureChanged, this, args, scopeName: string.Empty);
+        });
+    }
+
+    private static bool AreMetadataEqual(LanguageMetadata? left, LanguageMetadata? right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+        if (left is null || right is null)
+            return false;
+        return left.ContentEquals(right);
+    }
+
     private Dictionary<string, LanguageMetadata> BuildLanguageMetadataMap()
     {
-        var map = new Dictionary<string, LanguageMetadata>(StringComparer.OrdinalIgnoreCase);
-        foreach (var scope in _scopes.Values)
+        var ranked = new Dictionary<
+            string,
+            (LanguageMetadata Metadata, int Priority, string ScopeName)
+        >(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var scope in _scopes.Values.OrderBy(s => s.ScopeName, StringComparer.Ordinal))
         {
-            foreach (var meta in scope.DiscoverLanguages())
+            foreach (var entry in scope.DiscoverLanguagesWithPriority())
             {
-                if (map.TryGetValue(meta.CultureCode, out var existing) is false || meta.IsExternal)
-                    map[meta.CultureCode] = meta;
+                var candidate = entry.Metadata;
+                if (ranked.TryGetValue(candidate.CultureCode, out var existing) is false)
+                {
+                    ranked[candidate.CultureCode] = (candidate, entry.Priority, scope.ScopeName);
+                    continue;
+                }
+
+                if (
+                    ShouldReplaceMetadata(
+                        existing.Metadata,
+                        existing.Priority,
+                        existing.ScopeName,
+                        candidate,
+                        entry.Priority,
+                        scope.ScopeName
+                    )
+                )
+                {
+                    ranked[candidate.CultureCode] = (candidate, entry.Priority, scope.ScopeName);
+                }
             }
         }
+
+        var map = new Dictionary<string, LanguageMetadata>(
+            ranked.Count,
+            StringComparer.OrdinalIgnoreCase
+        );
+        foreach (var kv in ranked)
+            map[kv.Key] = kv.Value.Metadata;
         return map;
+    }
+
+    private static bool ShouldReplaceMetadata(
+        LanguageMetadata existing,
+        int existingPriority,
+        string existingScope,
+        LanguageMetadata candidate,
+        int candidatePriority,
+        string candidateScope
+    )
+    {
+        if (candidatePriority != existingPriority)
+            return candidatePriority > existingPriority;
+        if (candidate.IsExternal != existing.IsExternal)
+            return candidate.IsExternal;
+        return string.Compare(candidateScope, existingScope, StringComparison.Ordinal) >= 0;
     }
 
     private static string ExtractPrimaryLanguageSubtag(string cultureCode)
@@ -562,17 +670,42 @@ public sealed class LocalizationManager
     private LanguageMetadata? FindLanguageMetadata(string cultureCode)
     {
         LanguageMetadata? matched = null;
-        foreach (var scope in _scopes.Values)
+        var matchedPriority = int.MinValue;
+        var matchedScope = string.Empty;
+
+        foreach (var scope in _scopes.Values.OrderBy(s => s.ScopeName, StringComparer.Ordinal))
         {
-            foreach (var meta in scope.DiscoverLanguages())
+            foreach (var entry in scope.DiscoverLanguagesWithPriority())
             {
                 if (
-                    string.Equals(meta.CultureCode, cultureCode, StringComparison.OrdinalIgnoreCase)
-                    && (matched is null || meta.IsExternal)
+                    string.Equals(
+                        entry.Metadata.CultureCode,
+                        cultureCode,
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                    is false
                 )
-                    matched = meta;
+                    continue;
+
+                if (
+                    matched is null
+                    || ShouldReplaceMetadata(
+                        matched,
+                        matchedPriority,
+                        matchedScope,
+                        entry.Metadata,
+                        entry.Priority,
+                        scope.ScopeName
+                    )
+                )
+                {
+                    matched = entry.Metadata;
+                    matchedPriority = entry.Priority;
+                    matchedScope = scope.ScopeName;
+                }
             }
         }
+
         return matched;
     }
 
@@ -656,15 +789,21 @@ public sealed class LocalizationManager
             return removed;
         }
 
-        public IReadOnlyCollection<LanguageMetadata> DiscoverLanguages()
+        public IReadOnlyCollection<(
+            LanguageMetadata Metadata,
+            int Priority
+        )> DiscoverLanguagesWithPriority()
         {
             ILocalizationProvider[] snapshotProviders;
             lock (_providerLock)
                 snapshotProviders = _providers.ToArray();
 
-            var list = new List<LanguageMetadata>();
+            var list = new List<(LanguageMetadata Metadata, int Priority)>();
             foreach (var p in snapshotProviders)
-                list.AddRange(p.DiscoverLanguages());
+            {
+                foreach (var meta in p.DiscoverLanguages())
+                    list.Add((meta, p.Priority));
+            }
             return list;
         }
 
@@ -717,30 +856,50 @@ public sealed class LocalizationManager
             }
         }
 
-        public void Reload()
+        public void Reload() => Reload(notify: true);
+
+        public void Reload(bool notify)
         {
             RebuildSnapshotFromManager(invalidateProviderCache: true);
-            _manager.RefreshCurrentLanguageMetadata();
+            var metadataChanged = _manager.RefreshCurrentLanguageMetadataWithChangeDetection(
+                out var metadata
+            );
+            if (notify)
+                NotifyAfterSnapshotChange(notifyManager: metadataChanged, metadata);
+            else if (metadataChanged)
+                _manager.NotifyManagerMetadataChanged(metadata);
         }
 
-        public void ReloadAndNotify()
-        {
-            RebuildSnapshotFromManager(invalidateProviderCache: true);
-            _manager.RefreshCurrentLanguageMetadata();
-            NotifyAfterSnapshotChange();
-        }
+        public void ReloadAndNotify() => Reload(notify: true);
 
-        public void NotifyAfterSnapshotChange()
+        public void NotifyAfterSnapshotChange(
+            bool notifyManager = false,
+            LanguageMetadata? metadata = null
+        )
         {
-            var code = CurrentCultureCode;
-            var info = CurrentCultureInfo;
+            var (code, info, version) = _manager.GetCurrentCultureStateWithVersion();
             var args = new CultureChangedEventArgs(
                 code,
                 code,
                 info,
-                _manager.CurrentLanguageMetadata ?? _manager.FindLanguageMetadata(code)
+                metadata ?? _manager.CurrentLanguageMetadata ?? _manager.FindLanguageMetadata(code)
             );
-            _manager.DispatchNotification(() => RaiseCultureChanged(args));
+            _manager.DispatchNotification(() =>
+            {
+                if (Volatile.Read(ref _manager._cultureVersion) != version)
+                    return;
+
+                RaiseCultureChanged(args);
+                if (notifyManager)
+                {
+                    _manager.InvokeCultureChangedHandlers(
+                        _manager.CultureChanged,
+                        _manager,
+                        args,
+                        scopeName: string.Empty
+                    );
+                }
+            });
         }
 
         public void RaiseCultureChanged(CultureChangedEventArgs args)

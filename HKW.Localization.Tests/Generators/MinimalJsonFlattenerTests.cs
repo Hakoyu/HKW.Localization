@@ -1,4 +1,5 @@
 using System.Text;
+using HKW.Localization.Internal;
 using HKW.Localization.SourceGenerator;
 using Microsoft.CodeAnalysis.Text;
 
@@ -269,6 +270,71 @@ public sealed class MinimalJsonFlattenerTests
             Assert.AreEqual(document.Length, result.ErrorSpan.Start);
             Assert.AreEqual(0, result.ErrorSpan.Length);
             Assert.AreEqual(position, result.ErrorLineSpan.End);
+        }
+    }
+
+    [TestMethod]
+    public void Parse_EmptyKey_ShouldFailInBothMinimalFlattenerAndRuntimeJsonParser()
+    {
+        string[] emptyKeyDocuments = ["""{ "": "value" }""", """{ "Common": { "": "value" } }"""];
+
+        foreach (var document in emptyKeyDocuments)
+        {
+            var genResult = MinimalJsonFlattener.Parse(document);
+            AssertFailedWith(genResult, "key cannot be empty");
+
+            Assert.ThrowsExactly<InvalidDataException>(() =>
+                JsonLanguageParser.Parse(document, "en-US", isExternal: false)
+            );
+        }
+    }
+
+    [TestMethod]
+    public void Parse_CrossParserParity_BomNestedEscapesAndInvalidDocuments_ShouldMatch()
+    {
+        const string validWithBom =
+            "\uFEFF{\r\n"
+            + "  \"$meta\": { \"code\": \"en-US\", \"nativeName\": \"English\", \"isRtl\": false },\r\n"
+            + "  // comment\n"
+            + "  \"Common\": { \"Save\": \"Save\\nNow\", \"Emoji\": \"\\uD83D\\uDE00\", },\r\n"
+            + "}";
+
+        var genValid = MinimalJsonFlattener.Parse(validWithBom);
+        Assert.IsTrue(genValid.Succeed, genValid.ErrorMessage);
+        var runtimeValid = JsonLanguageParser.Parse(validWithBom, "fallback", isExternal: false);
+
+        Assert.AreEqual("en-US", runtimeValid.Metadata.CultureCode);
+        Assert.HasCount(genValid.Entries.Count, runtimeValid.Entries);
+        foreach (var entry in genValid.Entries)
+        {
+            Assert.IsTrue(runtimeValid.Entries.TryGetValue(entry.RawKey, out var runtimeVal));
+            Assert.AreEqual(entry.Value, runtimeVal);
+        }
+
+        string[] invalidDocuments =
+        [
+            """{ "Dup": "a", "Dup": "b" }""",
+            """{ "A.B": "a", "A": { "B": "b" } }""",
+            """{ "$meta": { "code": "en-US", "code": "zh-Hans" }, "Ok": "OK" }""",
+            """{ "Count": 42 }""",
+            """{ "": "empty" }""",
+        ];
+
+        foreach (var invalid in invalidDocuments)
+        {
+            var genInvalid = MinimalJsonFlattener.Parse(invalid);
+            Assert.IsFalse(genInvalid.Succeed, $"MinimalJsonFlattener should reject: {invalid}");
+
+            var runtimeThrew = false;
+            try
+            {
+                JsonLanguageParser.Parse(invalid, "en-US", isExternal: false);
+            }
+            catch (Exception)
+            {
+                runtimeThrew = true;
+            }
+            Assert.IsTrue(runtimeThrew, $"JsonLanguageParser should reject: {invalid}");
         }
     }
 

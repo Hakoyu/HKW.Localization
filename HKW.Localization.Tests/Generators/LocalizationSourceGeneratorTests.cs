@@ -385,6 +385,161 @@ public class LocalizationSourceGeneratorTests
         Assert.IsFalse(result.GeneratedTrees.Any());
     }
 
+    [TestMethod]
+    public void Generator_DefaultSourceFile_ShouldMatchAttributeDefaultEnJson()
+    {
+        Assert.AreEqual("en.json", new LocalizationClassAttribute().SourceFile);
+
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass]
+            public partial class DefaultFileLang;
+            """;
+
+        var result = RunGenerator(
+            sourceCode,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", """{ "Hello": "World" }""")]
+        );
+
+        Assert.IsEmpty(result.Diagnostics);
+        Assert.HasCount(1, result.GeneratedTrees);
+        var generated = result.GeneratedTrees[0].GetText().ToString();
+        Assert.IsTrue(generated.Contains("public string Hello =>"));
+    }
+
+    [TestMethod]
+    public void Generator_ReservedInstanceMethodsAndFormatMethodCollision_ShouldReportHkwLoc002AndCompile()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class CollisionLang;
+            """;
+        const string json = """
+            {
+              "GetText": "reserved1",
+              "FormatText": "reserved2",
+              "ObserveText": "reserved3",
+              "ObserveFormatText": "reserved4",
+              "Greeting": "Hello {0}",
+              "Format_Greeting": "collides with generated Format_Greeting method",
+              "Format_Welcome": "defined before Welcome",
+              "Welcome": "Welcome {0}",
+              "Safe": "OK"
+            }
+            """;
+
+        var compilation = CreateCompilation(sourceCode);
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            generators: [new LocalizationSourceGenerator().AsSourceGenerator()],
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+        );
+        driver = driver.RunGeneratorsAndUpdateCompilation(
+            compilation,
+            out var outputCompilation,
+            out var genDiagnostics
+        );
+
+        Assert.AreEqual(6, genDiagnostics.Count(d => d.Id == "HKWLOC002"));
+        var compileErrors = outputCompilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.IsEmpty(
+            compileErrors,
+            string.Join(Environment.NewLine, compileErrors.Select(e => e.ToString()))
+        );
+    }
+
+    [TestMethod]
+    public void Generator_InvalidBracesAndMalformedPluralTemplates_ShouldReportHkwLoc008()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class TemplateErrorLang;
+            """;
+        const string json = """
+            {
+              "StrayOpen": "Hello { world",
+              "StrayClose": "Hello } world",
+              "NamedToken": "Hello {name}",
+              "UnclosedPlural": "{0, plural, one{1 item}",
+              "EmptyPlural": "{0, plural, }",
+              "BrokenInsidePlural": "{0, plural, one{bad {abc}} other{#}}",
+              "ValidEscaped": "{{literal}} {0, plural, one{{{{0}}}} other{# items}}",
+              "ValidAligned": "{0,-10:N2}"
+            }
+            """;
+
+        var result = RunGenerator(
+            sourceCode,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+        );
+
+        Assert.AreEqual(6, result.Diagnostics.Count(d => d.Id == "HKWLOC008"));
+        var generated = result.GeneratedTrees[0].GetText().ToString();
+        Assert.IsTrue(generated.Contains("Format_ValidEscaped(object? arg0)"));
+        Assert.IsTrue(generated.Contains("Format_ValidAligned(object? arg0)"));
+        Assert.IsFalse(generated.Contains("StrayOpen"));
+    }
+
+    [TestMethod]
+    public void Generator_IncrementalCodeGen_ShouldRemainCachedWhenLeadingLinesShift()
+    {
+        const string source1 = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json", Scope = "ShiftDemo")]
+            public partial class ShiftLang;
+            """;
+        const string source2 = """
+            // Leading comment line 1
+            // Leading comment line 2
+
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json", Scope = "ShiftDemo")]
+            public partial class ShiftLang;
+            """;
+        const string json = """{ "Common": { "Save": "Save" } }""";
+
+        var compilation1 = CreateCompilation(source1);
+        var generator = new LocalizationSourceGenerator().AsSourceGenerator();
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            generators: [generator],
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)],
+            driverOptions: new GeneratorDriverOptions(
+                IncrementalGeneratorOutputKind.None,
+                trackIncrementalGeneratorSteps: true
+            )
+        );
+
+        driver = driver.RunGenerators(compilation1);
+
+        var tree1 = compilation1.SyntaxTrees.First();
+        var tree2 = CSharpSyntaxTree.ParseText(source2, path: tree1.FilePath);
+        var compilation2 = compilation1.ReplaceSyntaxTree(tree1, tree2);
+
+        driver = driver.RunGenerators(compilation2);
+        var secondRun = driver.GetRunResult().Results[0];
+
+        Assert.IsTrue(
+            secondRun.TrackedSteps.TryGetValue("LocalizationCodeGen", out var codeGenSteps)
+        );
+        foreach (var output in codeGenSteps.SelectMany(s => s.Outputs))
+        {
+            Assert.AreEqual(
+                IncrementalStepRunReason.Cached,
+                output.Reason,
+                "Expected code generation pipeline to remain cached when only class line numbers shift."
+            );
+        }
+    }
+
     private static CSharpCompilation CreateCompilation(string sourceCode)
     {
         var syntaxTree = CSharpSyntaxTree.ParseText(sourceCode, path: @"C:\fake\Demo.cs");

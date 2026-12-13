@@ -11,24 +11,24 @@ namespace HKW.Localization.Avalonia.Extensions;
 public abstract class LocalizedTextExtensionBase : MarkupExtension
 {
     /// <summary>
-    /// 动态格式化参数 0 (可绑定 ViewModel 属性, 数值变更或语言切换均自动重算)
+    /// 格式化参数 0 (支持 BindingBase 动态绑定或静态常量值; 数值变更或语言切换均自动重算)
     /// </summary>
-    public BindingBase? Arg0 { get; set; }
+    public object? Arg0 { get; set; }
 
     /// <summary>
-    /// 动态格式化参数 1
+    /// 格式化参数 1 (支持 BindingBase 动态绑定或静态常量值)
     /// </summary>
-    public BindingBase? Arg1 { get; set; }
+    public object? Arg1 { get; set; }
 
     /// <summary>
-    /// 动态格式化参数 2
+    /// 格式化参数 2 (支持 BindingBase 动态绑定或静态常量值)
     /// </summary>
-    public BindingBase? Arg2 { get; set; }
+    public object? Arg2 { get; set; }
 
     /// <summary>
-    /// 动态格式化参数 3
+    /// 格式化参数 3 (支持 BindingBase 动态绑定或静态常量值)
     /// </summary>
-    public BindingBase? Arg3 { get; set; }
+    public object? Arg3 { get; set; }
 
     /// <summary>
     /// 子类实现: 返回对应键的响应式文本流
@@ -41,16 +41,24 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
     protected abstract ILocalizationScope ResolveScope();
 
     /// <summary>
+    /// 子类可重写: 一次性解析目标作用域与响应式文本流, 避免在带参数绑定中重复查询作用域
+    /// </summary>
+    protected virtual (
+        ILocalizationScope Scope,
+        IObservable<string> Observable
+    ) ResolveBindingParts() => (ResolveScope(), ResolveObservable());
+
+    /// <summary>
     /// 向 XAML 目标属性提供响应式绑定或动态多参数 MultiBinding
     /// </summary>
     public override object ProvideValue(IServiceProvider serviceProvider)
     {
-        var textBinding = ResolveObservable().ToBinding();
         var argBindings = CollectArgs();
         if (argBindings.Count == 0)
-            return textBinding;
+            return ResolveObservable().ToBinding();
 
-        var scope = ResolveScope();
+        var (scope, observable) = ResolveBindingParts();
+        var textBinding = observable.ToBinding();
         var multi = new MultiBinding
         {
             Converter = new FuncMultiValueConverter<object?, string>(values =>
@@ -105,7 +113,13 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
         // 保留参数槽位, 防止仅设置 Arg1 时被错误压缩为格式化参数 {0}
         var list = new List<BindingBase>(lastIndex + 1);
         for (var i = 0; i <= lastIndex; i++)
-            list.Add(args[i] ?? new Binding { Source = string.Empty });
+        {
+            var arg = args[i];
+            if (arg is BindingBase binding)
+                list.Add(binding);
+            else
+                list.Add(new Binding { Source = arg ?? string.Empty });
+        }
         return list;
     }
 }
@@ -174,6 +188,20 @@ public sealed class TrExtension : LocalizedTextExtensionBase
     }
 
     /// <summary>
+    /// 一次性解析作用域与响应式文本流
+    /// </summary>
+    protected override (
+        ILocalizationScope Scope,
+        IObservable<string> Observable
+    ) ResolveBindingParts()
+    {
+        var (scopeName, rawKey, fallbackText) = ResolveEntry();
+        var manager = Manager ?? LocalizationManager.Default;
+        var scope = manager.GetScope(scopeName);
+        return (scope, scope.Observe(rawKey, fallbackText));
+    }
+
+    /// <summary>
     /// 解析目标本地化作用域
     /// </summary>
     protected override ILocalizationScope ResolveScope()
@@ -188,9 +216,8 @@ public sealed class TrExtension : LocalizedTextExtensionBase
     /// </summary>
     protected override IObservable<string> ResolveObservable()
     {
-        var (scopeName, rawKey, fallbackText) = ResolveEntry();
-        var manager = Manager ?? LocalizationManager.Default;
-        return manager.GetScope(scopeName).Observe(rawKey, fallbackText);
+        var (_, observable) = ResolveBindingParts();
+        return observable;
     }
 }
 

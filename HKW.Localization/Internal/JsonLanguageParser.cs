@@ -28,6 +28,12 @@ internal static class JsonLanguageParser
         bool isExternal
     )
     {
+        if (jsonContent is null)
+            throw new ArgumentNullException(nameof(jsonContent));
+
+        if (jsonContent.Length > 0 && jsonContent[0] == '\uFEFF')
+            jsonContent = jsonContent.Substring(1);
+
         var entries = new Dictionary<string, string>(StringComparer.Ordinal);
         string code = fallbackCultureCode;
         string nativeName = fallbackCultureCode;
@@ -55,6 +61,7 @@ internal static class JsonLanguageParser
 
             if (string.Equals(prop.Name, "$meta", StringComparison.Ordinal))
             {
+                ValidateMetadataDuplicateKeys(prop.Value);
                 if (prop.Value.ValueKind == JsonValueKind.Object)
                 {
                     if (
@@ -97,6 +104,9 @@ internal static class JsonLanguageParser
                 continue;
             }
 
+            if (string.IsNullOrEmpty(prop.Name))
+                throw new InvalidDataException("Localization JSON key cannot be empty.");
+
             FlattenElement(prop.Name, prop.Value, entries);
         }
 
@@ -109,6 +119,27 @@ internal static class JsonLanguageParser
             isExternal
         );
         return new ParsedLanguagePack(metadata, entries);
+    }
+
+    private static void ValidateMetadataDuplicateKeys(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var child in element.EnumerateObject())
+            {
+                if (keys.Add(child.Name) is false)
+                    throw new InvalidDataException(
+                        $"Duplicate JSON key '{child.Name}' in metadata."
+                    );
+                ValidateMetadataDuplicateKeys(child.Value);
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in element.EnumerateArray())
+                ValidateMetadataDuplicateKeys(item);
+        }
     }
 
     private static void FlattenElement(
@@ -131,6 +162,9 @@ internal static class JsonLanguageParser
             var objectKeys = new HashSet<string>(StringComparer.Ordinal);
             foreach (var child in element.EnumerateObject())
             {
+                if (string.IsNullOrEmpty(child.Name))
+                    throw new InvalidDataException("Localization JSON key cannot be empty.");
+
                 if (objectKeys.Add(child.Name) is false)
                 {
                     var dupKey = string.IsNullOrEmpty(prefix)

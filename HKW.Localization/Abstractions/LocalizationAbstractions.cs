@@ -79,6 +79,24 @@ public sealed class LanguageMetadata
     /// 返回包含本地名称与文化代码的字符串表示
     /// </summary>
     public override string ToString() => $"{NativeName} ({CultureCode})";
+
+    /// <summary>
+    /// 比较两个语言元信息是否完全一致
+    /// </summary>
+    internal bool ContentEquals(LanguageMetadata? other)
+    {
+        if (other is null)
+            return false;
+        if (ReferenceEquals(this, other))
+            return true;
+
+        return string.Equals(CultureCode, other.CultureCode, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(NativeName, other.NativeName, StringComparison.Ordinal)
+            && string.Equals(EnglishName, other.EnglishName, StringComparison.Ordinal)
+            && IsRightToLeft == other.IsRightToLeft
+            && string.Equals(ParentCulture, other.ParentCulture, StringComparison.OrdinalIgnoreCase)
+            && IsExternal == other.IsExternal;
+    }
 }
 
 /// <summary>
@@ -221,9 +239,9 @@ public sealed class LocalizationErrorEventArgs : EventArgs
 public sealed class LocalizationClassAttribute : Attribute
 {
     /// <summary>
-    /// 主语言 JSON 文件名或相对后缀 (例如 "zh-Hans.json")
+    /// 主语言 JSON 文件名或相对后缀 (默认 "en.json")
     /// </summary>
-    public string SourceFile { get; set; } = "zh-Hans.json";
+    public string SourceFile { get; set; } = "en.json";
 
     /// <summary>
     /// 绑定的本地化作用域名称 (默认为类名)
@@ -367,7 +385,13 @@ public interface ILocalizationScope
     bool TryGet(string key, out string value);
 
     /// <summary>
-    /// 重新加载本作用域的所有数据源快照
+    /// 重新加载本作用域的所有数据源快照并广播通知
     /// </summary>
     void Reload();
+
+    /// <summary>
+    /// 重新加载本作用域的所有数据源快照, 可选择是否广播变更通知
+    /// </summary>
+    /// <param name="notify">重载快照后是否触发作用域变更通知</param>
+    void Reload(bool notify);
 }
