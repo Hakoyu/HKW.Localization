@@ -345,7 +345,7 @@ public sealed class DefaultTextFormatter : ITextFormatter
                 }
             }
 
-            if (depth != 0)
+            if (depth != 0 || escapedBraceBalance != 0)
                 return false;
 
             var body = text.Substring(bodyStart, pos - bodyStart - 1);

@@ -1,7 +1,5 @@
 using System.CodeDom.Compiler;
 using HKW.SourceGeneratorUtils;
-using GeneratedItem = HKW.Localization.SourceGenerator.LocalizationSourceGenerator.GeneratedItem;
-using LocalizationTarget = HKW.Localization.SourceGenerator.LocalizationSourceGenerator.LocalizationTarget;
 
 namespace HKW.Localization.SourceGenerator;
 
@@ -104,8 +102,13 @@ internal sealed class LocalizationSourceWriter
 
             WriteSummary("全局默认本地化作用域");
             _writer.WriteLine(
-                "public static global::HKW.Localization.ILocalizationScope Scope => "
-                    + "global::HKW.Localization.LocalizationManager.Default.GetScope(ScopeName);"
+                "public static global::HKW.Localization.ILocalizationScope Scope => Instance._scope;"
+            );
+            WriteBlankLine();
+
+            WriteSummary("当前代理实例绑定的本地化作用域");
+            _writer.WriteLine(
+                "public global::HKW.Localization.ILocalizationScope BoundScope => _scope;"
             );
             WriteBlankLine();
 

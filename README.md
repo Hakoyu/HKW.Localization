@@ -77,9 +77,11 @@ LocalizationManager.Default.SetCulture("en-US");
 using var scopedLang = AppLang.Create(customManager);
 ```
 
-> `LocalizationManager` 默认当前文化与 `DefaultFallbackCulture` 均为 `"en"`（与 `[LocalizationClass]` 默认 `SourceFile = "en.json"` 对齐），可按需在启动时调用 `SetCulture(...)` 或调整 `DefaultFallbackCulture`。
+> `LocalizationManager` 默认当前文化与 `DefaultFallbackCulture` 均为 `"en"`（与 `[LocalizationClass]` 默认 `SourceFile = "en.json"` 对齐），可按需在启动时调用 `SetCulture(...)` 或调整 `DefaultFallbackCulture`。`SetCulture`、`ResolveCultureCode` 与 `DefaultFallbackCulture` 均严格拒绝 `null` 或空白字符串（抛出 `ArgumentException`），仅显式传入 `"Auto"` 时按系统 UI 文化自动匹配。
 >
-> 对 `net5.0+` 消费方，生成器通过 `[ModuleInitializer]` 自动完成枚举注册。对于 `netstandard2.0` / .NET Framework 项目（或由 `netstandard2.0` 共享类库定义枚举并交由 Avalonia 使用的场景），若仅使用强类型枚举而从未触及 `AppLang` 类型，请在启动阶段显式调用 `AppLang.RegisterKeyMapping()`；插件卸载场景可调用 `LocalizationKeyRegistry.UnregisterEnum<TKeyEnum>()` 释放引用。
+> `AppLang.Create(...)` 创建的独立代理实例可通过 `scopedLang.BoundScope` 直接访问其绑定的 `ILocalizationScope`；插件卸载释放空闲作用域时，可先注销数据源再调用 `LocalizationManager.TryRemoveScope(...)` 与 `LocalizationKeyRegistry.UnregisterEnum<TKeyEnum>()`。
+>
+> 对 `net5.0+` 消费方，生成器通过 `[ModuleInitializer]` 自动完成枚举注册。对于 `netstandard2.0` / .NET Framework 项目（或由 `netstandard2.0` 共享类库定义枚举并交由 Avalonia 使用的场景），若仅使用强类型枚举而从未触及 `AppLang` 类型，请在启动阶段显式调用 `AppLang.RegisterKeyMapping()`。
 
 ### 5. 在 AXAML 中零反射热切换绑定
 
@@ -103,6 +105,22 @@ using var scopedLang = AppLang.Create(customManager);
 
 默认 `DefaultTextFormatter` 支持标准索引格式与轻量 CLDR 复数子集（内置 `zh/ja/ko/vi/th`、`fr/pt`、`ru/uk`、`pl`、`ar` 及默认西欧规则；其中东亚语言为兼容常见简化模板在精确整数 `1` 时亦允许命中 `one`），并支持复数文本中的 `#`、`\#` 与 `'#'` 字面转义。
 
+## MSBuild 约定配置属性（零代码模式与自动引入）
+
+安装 `HKW.Localization.SourceGenerator` 后，可在 `.csproj` 的 `<PropertyGroup>` 中使用以下属性自动引入语言包或免写 `[LocalizationClass]` 声明：
+
+| MSBuild 属性 | 默认值 | 说明 |
+| --- | --- | --- |
+| `HkwLocalizationDirectory` | （空） | 约定语言文件目录（如 `Lang`），自动将该目录下 `*.json` 加入 `AdditionalFiles` 与 `EmbeddedResource` |
+| `HkwLocalizationAutoInclude` | `true` | 设为 `false` 时关闭 `HkwLocalizationDirectory` 的自动引入 |
+| `HkwLocalizationAutoEmbed` | `true` | 设为 `false` 时仅加入 `AdditionalFiles` 做编译期校验而不嵌入 `EmbeddedResource` |
+| `HkwLocalizationPrimaryFile` | （空） | 启用 MSBuild 零代码生成模式时指定的主语言文件名或相对后缀（如 `en-US.json`） |
+| `HkwLocalizationNamespace` | `Localization` | 零代码模式生成类的命名空间 |
+| `HkwLocalizationClassName` | `Lang` | 零代码模式生成的代理类名 |
+| `HkwLocalizationScope` | 同类名 | 零代码模式绑定的作用域名称 |
+| `HkwLocalizationKeyEnumName` | `{ClassName}Key` | 零代码模式生成的强类型 Key 枚举名 |
+| `HkwLocalizationValidateSiblings` | `true` | 设为 `false` 时关闭同目录附属语言文件的编译期一致性校验 |
+
 ## 编译期诊断码 (`HKWLOC001~009`)
 
 | 诊断码 | 级别 | 说明 |
@@ -113,6 +131,6 @@ using var scopedLang = AppLang.Create(customManager);
 | `HKWLOC004` | Warning | 附属语言缺失主语言中定义的键 |
 | `HKWLOC005` | Warning | 附属语言包含主语言中不存在的孤儿键 |
 | `HKWLOC006` | Warning | 未在 `AdditionalFiles` 中找到指定的主语言 JSON 文件 |
-| `HKWLOC007` | Error | `[LocalizationClass]` 标记目标非法（必须为顶层非抽象非泛型非静态 `partial class`） |
+| `HKWLOC007` | Error | `[LocalizationClass]` 标记目标非法（必须为顶层非 `file` 非抽象非泛型非静态 `partial class`，且同命名空间 `KeyEnumName` 不可重复） |
 | `HKWLOC008` | Error | 占位符索引非法或超过上限 (`[0, 31]`)，或模板大括号/复数块语法无效 |
 | `HKWLOC009` | Warning | 主语言 `SourceFile` 匹配到多个 `AdditionalFiles` 存在歧义 |

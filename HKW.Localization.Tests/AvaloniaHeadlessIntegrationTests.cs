@@ -326,15 +326,17 @@ public sealed class AvaloniaHeadlessIntegrationTests
             Arg0 = "A",
             Arg1 = 42,
         };
-        var staticMulti = (MultiBinding)staticArgsExt.ProvideValue(null!);
-        Assert.HasCount(1, staticMulti.Bindings);
+        var staticBindingObj = staticArgsExt.ProvideValue(null!);
+        Assert.IsInstanceOfType<BindingBase>(staticBindingObj);
+        Assert.IsNotInstanceOfType<MultiBinding>(staticBindingObj);
+        var staticBinding = (BindingBase)staticBindingObj;
 
         Dispatcher.UIThread.Invoke(() =>
         {
             emptyBlock = new TextBlock();
             emptyBlock.Bind(TextBlock.TextProperty, emptyBinding);
             staticArgsBlock = new TextBlock();
-            staticArgsBlock.Bind(TextBlock.TextProperty, staticMulti);
+            staticArgsBlock.Bind(TextBlock.TextProperty, staticBinding);
             window = new Window
             {
                 Content = new StackPanel { Children = { emptyBlock, staticArgsBlock } },
@@ -348,6 +350,149 @@ public sealed class AvaloniaHeadlessIntegrationTests
         Assert.AreEqual("A-42", staticArgsBlock!.Text);
 
         Dispatcher.UIThread.Invoke(() => window!.Close());
+    }
+
+    [TestMethod]
+    public void TrExtension_InStyleAndDataTemplate_ShouldBindAndHotSwitchAcrossMultipleInstances()
+    {
+        var previousCulture = LocalizationManager.Default.CurrentCultureCode;
+        var provider = new Providers.MemoryLocalizationProvider("TemplateScope", priority: 200)
+            .AddLanguage(
+                new LanguageMetadata("en-US", "English"),
+                new Dictionary<string, string>
+                {
+                    ["StyleLabel"] = "Styled En",
+                    ["ItemPrefix"] = "Item {0}",
+                }
+            )
+            .AddLanguage(
+                new LanguageMetadata("zh-Hans", "简体中文"),
+                new Dictionary<string, string>
+                {
+                    ["StyleLabel"] = "样式中文",
+                    ["ItemPrefix"] = "条目 {0}",
+                }
+            );
+        LocalizationManager.Default.RegisterProvider(provider);
+        AvaloniaLocalizationHost.Initialize(LocalizationManager.Default);
+        LocalizationManager.Default.SetCulture("en-US", forceReload: true);
+
+        try
+        {
+            const string xaml = """
+                <StackPanel xmlns="https://github.com/avaloniaui"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                            xmlns:loc="clr-namespace:HKW.Localization.Avalonia.Extensions;assembly=HKW.Localization.Avalonia">
+                  <StackPanel.Styles>
+                    <Style Selector="TextBlock.localized">
+                      <Setter Property="Text" Value="{loc:Tr StyleLabel, Scope=TemplateScope}" />
+                    </Style>
+                  </StackPanel.Styles>
+                  <TextBlock x:Name="StyledA" Classes="localized" />
+                  <TextBlock x:Name="StyledB" Classes="localized" />
+                  <ContentControl x:Name="HostA" Content="X">
+                    <ContentControl.ContentTemplate>
+                      <DataTemplate>
+                        <TextBlock Text="{loc:Tr ItemPrefix, Scope=TemplateScope, Arg0={Binding}}" />
+                      </DataTemplate>
+                    </ContentControl.ContentTemplate>
+                  </ContentControl>
+                </StackPanel>
+                """;
+
+            Window? window = null;
+            TextBlock? styledA = null;
+            TextBlock? styledB = null;
+            ContentControl? hostA = null;
+            TextBlock? itemA = null;
+            TextBlock? itemB = null;
+
+            Dispatcher.UIThread.Invoke(() =>
+            {
+                var panel = AvaloniaRuntimeXamlLoader.Parse<StackPanel>(xaml);
+                styledA = panel.FindControl<TextBlock>("StyledA");
+                styledB = panel.FindControl<TextBlock>("StyledB");
+                hostA = panel.FindControl<ContentControl>("HostA");
+                var sharedTemplate = hostA!.ContentTemplate!;
+                itemA = (TextBlock)sharedTemplate.Build("X")!;
+                itemA.DataContext = "X";
+                itemB = (TextBlock)sharedTemplate.Build("Y")!;
+                itemB.DataContext = "Y";
+                panel.Children.Add(itemA);
+                panel.Children.Add(itemB);
+                window = new Window { Content = panel };
+                window.Show();
+            });
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.AreEqual("Styled En", styledA!.Text);
+            Assert.AreEqual("Styled En", styledB!.Text);
+            Assert.AreEqual("Item X", itemA!.Text);
+            Assert.AreEqual("Item Y", itemB!.Text);
+
+            LocalizationManager.Default.SetCulture("zh-Hans");
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.AreEqual("样式中文", styledA.Text);
+            Assert.AreEqual("样式中文", styledB.Text);
+            Assert.AreEqual("条目 X", itemA.Text);
+            Assert.AreEqual("条目 Y", itemB.Text);
+
+            Dispatcher.UIThread.Invoke(() => window!.Close());
+        }
+        finally
+        {
+            LocalizationManager.Default.UnregisterProvider(provider);
+            LocalizationManager.Default.SetCulture(previousCulture, forceReload: true);
+        }
+    }
+
+    [TestMethod]
+    public void TypedTrExtension_WithDynamicArg_ShouldResolveScopeOnlyOnceAndFormatStaticArgsWithoutMultiBinding()
+    {
+        var manager = new LocalizationManager();
+        manager.RegisterProvider(
+            new Providers.MemoryLocalizationProvider("CountingScope").AddLanguage(
+                new LanguageMetadata("en", "English"),
+                new Dictionary<string, string> { ["Pair"] = "{0}:{1}" }
+            )
+        );
+        var scope = manager.GetScope("CountingScope");
+
+        var dynamicExt = new CountingTypedTrExtension(scope, TestLangKey.Common_Summary)
+        {
+            Arg0 = new Binding { Source = "L" },
+            Arg1 = "R",
+        };
+        var dynamicResult = dynamicExt.ProvideValue(null!);
+        Assert.IsInstanceOfType<MultiBinding>(dynamicResult);
+        Assert.AreEqual(1, dynamicExt.ResolveScopeCallCount);
+
+        var staticExt = new CountingTypedTrExtension(scope, TestLangKey.Common_Summary)
+        {
+            Arg0 = "A",
+            Arg1 = "B",
+        };
+        var staticResult = staticExt.ProvideValue(null!);
+        Assert.IsInstanceOfType<BindingBase>(staticResult);
+        Assert.IsNotInstanceOfType<MultiBinding>(staticResult);
+        Assert.AreEqual(1, staticExt.ResolveScopeCallCount);
+    }
+
+    private sealed class CountingTypedTrExtension(ILocalizationScope scope, TestLangKey key)
+        : TypedTrExtension<TestLangKey>(key)
+    {
+        public int ResolveScopeCallCount { get; private set; }
+
+        protected override ILocalizationScope ResolveScope()
+        {
+            ResolveScopeCallCount++;
+            return scope;
+        }
+
+        protected override string GetRawKey(TestLangKey key) => "Pair";
+
+        protected override string GetFallback(TestLangKey key) => "{0}:{1}";
     }
 
     private enum UnregisteredLangKey

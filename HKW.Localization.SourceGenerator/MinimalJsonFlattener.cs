@@ -208,7 +208,7 @@ internal static class MinimalJsonFlattener
     {
         private readonly string _src;
         private readonly LineIndex _lineIndex;
-        private readonly HashSet<string> _flattenedKeys = [with(StringComparer.Ordinal)];
+        private readonly HashSet<string> _flattenedKeys = new(StringComparer.Ordinal);
         public int Position { get; private set; }
         public bool IsEof => Position >= _src.Length;
 

@@ -13,10 +13,9 @@ public sealed class EmbeddedJsonLocalizationProvider
 {
     private readonly Assembly _assembly;
     private readonly string? _resourcePrefix;
-    private readonly Dictionary<string, ParsedLanguagePack> _packs =
-    [
-        with(StringComparer.OrdinalIgnoreCase),
-    ];
+    private readonly Dictionary<string, ParsedLanguagePack> _packs = new(
+        StringComparer.OrdinalIgnoreCase
+    );
     private bool _initialized;
 #if NET10_0_OR_GREATER
     private readonly Lock _lock = new();
@@ -342,7 +341,7 @@ public sealed class FileSystemJsonLocalizationProvider
     private static string ReadAllTextWithRetry(string path)
     {
         const int maxAttempts = 4;
-        for (var attempt = 0; attempt < maxAttempts; attempt++)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
@@ -364,9 +363,6 @@ public sealed class FileSystemJsonLocalizationProvider
                 Thread.Sleep(25 * (attempt + 1));
             }
         }
-
-        // 理论上不会到达此处, 兜底直接读取以便抛出最终异常
-        return File.ReadAllText(path);
     }
 
     /// <summary>
@@ -619,7 +615,7 @@ public sealed class MemoryLocalizationProvider : ILocalizationProvider
     private readonly Dictionary<
         string,
         (LanguageMetadata Meta, Dictionary<string, string> Table)
-    > _tables = [with(StringComparer.OrdinalIgnoreCase)];
+    > _tables = new(StringComparer.OrdinalIgnoreCase);
 #if NET10_0_OR_GREATER
     private readonly Lock _lock = new();
 #else

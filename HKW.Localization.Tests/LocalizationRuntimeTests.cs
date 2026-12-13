@@ -1090,6 +1090,228 @@ public class LocalizationRuntimeTests
         );
     }
 
+    [TestMethod]
+    public void SetCulture_ForceReload_ShouldRefreshModifiedDiskMetadataImmediately()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocForceMeta_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var filePath = Path.Combine(tempDir, "ar-SA.json");
+            File.WriteAllText(
+                filePath,
+                """
+                {
+                  "$meta": { "code": "ar-SA", "nativeName": "العربية", "isRtl": false },
+                  "Title": "v1"
+                }
+                """
+            );
+
+            var manager = new LocalizationManager();
+            using var provider = manager.RegisterDirectory(
+                "ForceMetaScope",
+                tempDir,
+                priority: 100,
+                enableHotReload: false
+            );
+            manager.SetCulture("ar-SA");
+            Assert.IsFalse(manager.CurrentLanguageMetadata?.IsRightToLeft ?? true);
+
+            File.WriteAllText(
+                filePath,
+                """
+                {
+                  "$meta": { "code": "ar-SA", "nativeName": "العربية", "isRtl": true },
+                  "Title": "v2"
+                }
+                """
+            );
+
+            CultureChangedEventArgs? captured = null;
+            manager.CultureChanged += (_, e) => captured = e;
+            manager.SetCulture("ar-SA", forceReload: true);
+
+            Assert.IsTrue(captured?.Metadata?.IsRightToLeft);
+            Assert.IsTrue(manager.CurrentLanguageMetadata?.IsRightToLeft);
+            Assert.AreEqual("v2", manager.GetScope("ForceMetaScope").Get("Title", "fb"));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, true);
+        }
+    }
+
+    [TestMethod]
+    public void AsyncDispatch_ManagerMetadataChangeInScopeB_ShouldNotDropQueuedScopeAReload()
+    {
+        var dispatcher = new QueuedLocalizationDispatcher();
+        var manager = new LocalizationManager { Dispatcher = dispatcher };
+        var providerA = new MemoryLocalizationProvider("ScopeA").AddLanguage(
+            new LanguageMetadata("en", "English"),
+            new Dictionary<string, string> { ["Key"] = "v1" }
+        );
+        manager.RegisterProvider(providerA, notify: false);
+        dispatcher.DrainFifo();
+
+        var scopeA = manager.GetScope("ScopeA");
+        var scopeANotifications = 0;
+        var managerNotifications = 0;
+        scopeA.CultureChanged += (_, _) => scopeANotifications++;
+        manager.CultureChanged += (_, _) => managerNotifications++;
+
+        providerA.AddLanguage(
+            new LanguageMetadata("en", "English"),
+            new Dictionary<string, string> { ["Key"] = "v2" }
+        );
+        // 1. ScopeA 排队发送重载通知 (不改变当前语言元信息)
+        scopeA.Reload();
+
+        // 2. 在 UI 线程消费队列前, ScopeB 注册更高优先级的新元信息触发 Manager.CultureChanged
+        var providerB = new MemoryLocalizationProvider("ScopeB", priority: 200).AddLanguage(
+            new LanguageMetadata("en", "English Updated", isRightToLeft: true),
+            new Dictionary<string, string> { ["Other"] = "x" }
+        );
+        manager.RegisterProvider(providerB, notify: false);
+
+        // 3. UI 线程顺序消费两个排队回调, ScopeA 的刷新不应被 ScopeB 的 Manager 版本号吞噬
+        dispatcher.DrainFifo();
+
+        Assert.AreEqual(1, scopeANotifications);
+        Assert.AreEqual(1, managerNotifications);
+    }
+
+    [TestMethod]
+    public void DefaultFallbackCultureEn_WithOnlyEnUsPack_ShouldFallbackForUnknownCulture()
+    {
+        var manager = new LocalizationManager();
+        manager.RegisterProvider(
+            new MemoryLocalizationProvider("EnDefaultFallbackScope")
+                .AddLanguage(
+                    new LanguageMetadata("en-US", "English (US)"),
+                    new Dictionary<string, string> { ["Hello"] = "Hello US" }
+                )
+                .AddLanguage(
+                    new LanguageMetadata("zh-Hans", "简体中文"),
+                    new Dictionary<string, string> { ["Hello"] = "你好" }
+                )
+        );
+        var scope = manager.GetScope("EnDefaultFallbackScope");
+
+        manager.SetCulture("ko-KR");
+        Assert.AreEqual("Hello US", scope.Get("Hello", "fallback"));
+        Assert.AreEqual(
+            "en-US",
+            manager.ResolveCultureCode("Auto", CultureInfo.GetCultureInfo("ko-KR"))
+        );
+    }
+
+    [TestMethod]
+    public void EmptyOrWhitespaceCultureArguments_ShouldThrowArgumentException()
+    {
+        var manager = new LocalizationManager();
+
+        Assert.ThrowsExactly<ArgumentException>(() => manager.DefaultFallbackCulture = "");
+        Assert.ThrowsExactly<ArgumentException>(() => manager.DefaultFallbackCulture = "   ");
+        Assert.ThrowsExactly<ArgumentException>(() => manager.DefaultFallbackCulture = null!);
+        Assert.ThrowsExactly<ArgumentException>(() => manager.SetCulture(""));
+        Assert.ThrowsExactly<ArgumentException>(() => manager.SetCulture("   "));
+        Assert.ThrowsExactly<ArgumentException>(() => manager.SetCulture(null!));
+        Assert.ThrowsExactly<ArgumentException>(() => manager.ResolveCultureCode(""));
+        Assert.ThrowsExactly<ArgumentException>(() => manager.ResolveCultureCode("   "));
+        Assert.ThrowsExactly<ArgumentException>(() => manager.ResolveCultureCode(null!));
+    }
+
+    [TestMethod]
+    public void RegisterProvider_DuplicateInstance_ShouldDeduplicateAndUnregisterCleanly()
+    {
+        var manager = new LocalizationManager();
+        var provider = new MemoryLocalizationProvider("DedupScope").AddLanguage(
+            new LanguageMetadata("en", "English"),
+            new Dictionary<string, string> { ["Title"] = "Hello" }
+        );
+        var scope = manager.GetScope("DedupScope");
+        var notifications = 0;
+        scope.CultureChanged += (_, _) => notifications++;
+
+        manager.RegisterProvider(provider);
+        manager.RegisterProvider(provider);
+
+        Assert.AreEqual(1, notifications);
+        Assert.AreEqual("Hello", scope.Get("Title", "fb"));
+
+        Assert.IsTrue(manager.UnregisterProvider(provider));
+        Assert.IsFalse(manager.UnregisterProvider(provider));
+        Assert.AreEqual("fb", scope.Get("Title", "fb"));
+
+        Assert.IsTrue(manager.TryRemoveScope("DedupScope"));
+        Assert.IsFalse(manager.TryRemoveScope("DedupScope"));
+    }
+
+    [TestMethod]
+    public void UnregisteredDirectoryProvider_ShouldNotReloadScopeOnDiskChange()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocUnregDir_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var filePath = Path.Combine(tempDir, "en.json");
+            File.WriteAllText(filePath, """{ "Title": "v1" }""");
+
+            var manager = new LocalizationManager();
+            using var provider = manager.RegisterDirectory(
+                "UnregDirScope",
+                tempDir,
+                priority: 100,
+                enableHotReload: true
+            );
+            var scope = manager.GetScope("UnregDirScope");
+            Assert.IsTrue(manager.UnregisterProvider(provider));
+
+            var reloadNotified = 0;
+            scope.CultureChanged += (_, _) => Interlocked.Increment(ref reloadNotified);
+
+            File.WriteAllText(filePath, """{ "Title": "v2" }""");
+            Thread.Sleep(350);
+
+            Assert.AreEqual(0, Volatile.Read(ref reloadNotified));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, true);
+        }
+    }
+
+    [TestMethod]
+    public void DefaultTextFormatter_UnbalancedEscapedBracesAndNegativePlural_ShouldHandleSafely()
+    {
+        var formatter = DefaultTextFormatter.Instance;
+        var en = CultureInfo.GetCultureInfo("en-US");
+
+        const string unbalanced = "{0, plural, other{{{unclosed}}";
+        Assert.IsFalse(formatter.TryFormat(unbalanced, en, [1], out var fb, out var err));
+        Assert.AreEqual(unbalanced, fb);
+        Assert.IsNotNull(err);
+
+        Assert.AreEqual(
+            "minus one",
+            formatter.Format("{0, plural, =-1{minus one} one{one} other{#}}", en, [-1])
+        );
+    }
+
+    [TestMethod]
+    public void GeneratedProxy_ShouldExposeCachedScopeAndBoundScope()
+    {
+        var manager = new LocalizationManager();
+        using var scoped = TestLang.Create(manager);
+
+        Assert.AreSame(TestLang.Instance.BoundScope, TestLang.Scope);
+        Assert.AreSame(manager.GetScope(TestLang.ScopeName), scoped.BoundScope);
+        Assert.AreNotSame(TestLang.Scope, scoped.BoundScope);
+    }
+
     private enum TempRegistryKey
     {
         Sample = 0,

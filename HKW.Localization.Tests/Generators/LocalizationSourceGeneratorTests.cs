@@ -623,6 +623,103 @@ public class LocalizationSourceGeneratorTests
         Assert.IsTrue(resultBA.GeneratedTrees[0].GetText().ToString().Contains("\"Alpha\""));
     }
 
+    [TestMethod]
+    public void Generator_FileLocalClassAndDuplicateKeyEnumName_ShouldReportHkwLoc007AndAvoidCompileErrors()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json")]
+            file partial class FileLocalLang;
+            [LocalizationClass(SourceFile = "en.json", KeyEnumName = "SharedLangKey")]
+            public partial class FirstLang;
+            [LocalizationClass(SourceFile = "en.json", KeyEnumName = "SharedLangKey")]
+            public partial class SecondLang;
+            """;
+
+        var compilation = CreateCompilation(sourceCode);
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            generators: [new LocalizationSourceGenerator().AsSourceGenerator()],
+            additionalTexts:
+            [
+                new InMemoryAdditionalText(@"C:\fake\Lang\en.json", """{ "Ok": "OK" }"""),
+            ]
+        );
+        driver = driver.RunGeneratorsAndUpdateCompilation(
+            compilation,
+            out var outputCompilation,
+            out var genDiagnostics
+        );
+
+        Assert.AreEqual(2, genDiagnostics.Count(d => d.Id == "HKWLOC007"));
+        Assert.HasCount(1, driver.GetRunResult().GeneratedTrees);
+        var compileErrors = outputCompilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.IsEmpty(
+            compileErrors,
+            string.Join(Environment.NewLine, compileErrors.Select(e => e.ToString()))
+        );
+    }
+
+    [TestMethod]
+    public void Generator_BoundScopeReservedNameAndUnbalancedEscapedBracesInPlural_ShouldReportDiagnostics()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class EdgeLang;
+            """;
+        const string json = """
+            {
+              "BoundScope": "reserved",
+              "BadEscapedPlural": "{0, plural, other{{{unclosed}}",
+              "Good": "OK"
+            }
+            """;
+
+        var result = RunGenerator(
+            sourceCode,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+        );
+
+        Assert.AreEqual(1, result.Diagnostics.Count(d => d.Id == "HKWLOC002"));
+        Assert.AreEqual(1, result.Diagnostics.Count(d => d.Id == "HKWLOC008"));
+        var generated = result.GeneratedTrees[0].GetText().ToString();
+        Assert.IsTrue(
+            generated.Contains(
+                "public static global::HKW.Localization.ILocalizationScope Scope => Instance._scope;"
+            )
+        );
+        Assert.IsTrue(
+            generated.Contains(
+                "public global::HKW.Localization.ILocalizationScope BoundScope => _scope;"
+            )
+        );
+    }
+
+    [TestMethod]
+    public void Generator_MultipleTargetsSharingBrokenPrimaryJson_ShouldReportHkwLoc001Once()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "broken.json")]
+            public partial class BrokenA;
+            [LocalizationClass(SourceFile = "broken.json")]
+            public partial class BrokenB;
+            """;
+
+        var result = RunGenerator(
+            sourceCode,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\broken.json", """{ "Bad": 123 }""")]
+        );
+
+        Assert.AreEqual(1, result.Diagnostics.Count(d => d.Id == "HKWLOC001"));
+    }
+
     private static CSharpCompilation CreateCompilation(string sourceCode)
     {
         var syntaxTree = CSharpSyntaxTree.ParseText(sourceCode, path: @"C:\fake\Demo.cs");

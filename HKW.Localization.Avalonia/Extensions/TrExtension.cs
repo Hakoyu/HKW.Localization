@@ -49,6 +49,12 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
     ) ResolveBindingParts() => (ResolveScope(), ResolveObservable());
 
     /// <summary>
+    /// 子类可重写: 当所有格式化参数均为静态常量时直接返回格式化后的响应式文本流, 以免除 MultiBinding 包装开销
+    /// </summary>
+    protected virtual IObservable<string>? ResolveStaticFormattedObservable(object?[] staticArgs) =>
+        null;
+
+    /// <summary>
     /// 向 XAML 目标属性提供响应式绑定或动态多参数 MultiBinding
     /// </summary>
     public override object ProvideValue(IServiceProvider serviceProvider)
@@ -57,25 +63,31 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
         if (argPlan.SlotCount == 0)
             return ResolveObservable().ToBinding();
 
-        var (scope, observable) = ResolveBindingParts();
-        var textBinding = observable.ToBinding();
-
-        // 若全部参数均为静态常量, 直接使用单值转换器避免为每个静态参数创建额外 Binding 订阅
+        // 若全部参数均为静态常量, 优先通过子类直连 ObserveFormat 返回单 BindingBase, 免除 MultiBinding 包装开销
         if (argPlan.DynamicBindings.Count == 0)
         {
             var staticArgs = argPlan.StaticValues;
+            var directObservable = ResolveStaticFormattedObservable(staticArgs);
+            if (directObservable is not null)
+                return directObservable.ToBinding();
+
+            var (staticScope, staticObservable) = ResolveBindingParts();
+            var staticTextBinding = staticObservable.ToBinding();
             var singleMulti = new MultiBinding
             {
                 Converter = new FuncMultiValueConverter<object?, string>(values =>
                 {
                     var templateRaw = SanitizeBindingValue(values.FirstOrDefault());
                     var template = templateRaw?.ToString() ?? string.Empty;
-                    return scope.FormatTemplate(template, staticArgs);
+                    return staticScope.FormatTemplate(template, staticArgs);
                 }),
             };
-            singleMulti.Bindings.Add(textBinding);
+            singleMulti.Bindings.Add(staticTextBinding);
             return singleMulti;
         }
+
+        var (scope, observable) = ResolveBindingParts();
+        var textBinding = observable.ToBinding();
 
         var slotCount = argPlan.SlotCount;
         var slotIsDynamic = argPlan.SlotIsDynamic;
@@ -272,6 +284,18 @@ public sealed class TrExtension : LocalizedTextExtensionBase
     }
 
     /// <summary>
+    /// 解析纯静态参数场景下的格式化响应式文本流
+    /// </summary>
+    protected override IObservable<string> ResolveStaticFormattedObservable(object?[] staticArgs)
+    {
+        var manager = Manager ?? LocalizationManager.Default;
+        var (scopeName, rawKey, fallbackText, isEmpty) = ResolveEntry(manager);
+        if (isEmpty)
+            return EmptyTextObservable.Instance;
+        return manager.GetScope(scopeName).ObserveFormat(rawKey, fallbackText, staticArgs);
+    }
+
+    /// <summary>
     /// 解析目标本地化作用域
     /// </summary>
     protected override ILocalizationScope ResolveScope()
@@ -346,6 +370,24 @@ public abstract class TypedTrExtension<TKeyEnum> : LocalizedTextExtensionBase
     /// 将枚举映射为主语言回退原文
     /// </summary>
     protected abstract string GetFallback(TKeyEnum key);
+
+    /// <summary>
+    /// 一次性解析目标作用域与响应式文本流, 避免在带动态参数绑定中重复查询作用域
+    /// </summary>
+    protected override (
+        ILocalizationScope Scope,
+        IObservable<string> Observable
+    ) ResolveBindingParts()
+    {
+        var scope = ResolveScope();
+        return (scope, scope.Observe(GetRawKey(Key), GetFallback(Key)));
+    }
+
+    /// <summary>
+    /// 解析纯静态参数场景下的格式化响应式文本流
+    /// </summary>
+    protected override IObservable<string> ResolveStaticFormattedObservable(object?[] staticArgs) =>
+        ResolveScope().ObserveFormat(GetRawKey(Key), GetFallback(Key), staticArgs);
 
     /// <summary>
     /// 解析对应强类型键的响应式文本流

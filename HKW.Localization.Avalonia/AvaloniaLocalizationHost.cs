@@ -177,10 +177,7 @@ public static class LocalizationBehavior
         manager.CultureChanged += handler;
 
         void handler(object? _, CultureChangedEventArgs args) =>
-            DispatchApplyFlowDirection(
-                control,
-                args.Metadata?.IsRightToLeft ?? args.NewCultureInfo.TextInfo.IsRightToLeft
-            );
+            DispatchApplyFlowDirection(control);
     }
 
     private static void UnsubscribeCultureChanged(Control control)
@@ -203,23 +200,23 @@ public static class LocalizationBehavior
     {
         var meta = manager.CurrentLanguageMetadata;
         var isRtl = meta?.IsRightToLeft ?? manager.CurrentCultureInfo.TextInfo.IsRightToLeft;
-        // 属性首次设置时立即应用当前方向; 后续语言事件由 DispatchApplyFlowDirection 线程封送
+        // 属性首次设置时立即应用当前方向; 后续语言事件由 DispatchApplyFlowDirection 线程封送并实时读取最新状态
         ApplyFlowDirection(control, isRtl);
     }
 
-    private static void DispatchApplyFlowDirection(Control control, bool isRtl)
+    private static void DispatchApplyFlowDirection(Control control)
     {
         if (Dispatcher.UIThread.CheckAccess())
         {
             if (GetAutoFlowDirection(control) && control.IsAttachedToVisualTree())
-                ApplyFlowDirection(control, isRtl);
+                ApplyFlowDirection(control, ResolveManager(control));
         }
         else
         {
             Dispatcher.UIThread.Post(() =>
             {
                 if (GetAutoFlowDirection(control) && control.IsAttachedToVisualTree())
-                    ApplyFlowDirection(control, isRtl);
+                    ApplyFlowDirection(control, ResolveManager(control));
             });
         }
     }
