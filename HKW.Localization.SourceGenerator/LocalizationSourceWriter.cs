@@ -78,6 +78,10 @@ internal sealed class LocalizationSourceWriter
             );
             WriteBlankLine();
             _writer.WriteLine(
+                "private static readonly global::System.ComponentModel.PropertyChangedEventArgs _allPropertiesChangedEventArgs = "
+                    + "new global::System.ComponentModel.PropertyChangedEventArgs(string.Empty);"
+            );
+            _writer.WriteLine(
                 "private readonly global::HKW.Localization.ILocalizationScope _scope;"
             );
             _writer.WriteLine("private readonly bool _canDispose;");
@@ -198,9 +202,7 @@ internal sealed class LocalizationSourceWriter
         _writer.WriteLine("public void RaiseAllChanged()");
         using (var _ = WriteBlock())
         {
-            _writer.WriteLine(
-                "PropertyChanged?.Invoke(this, new global::System.ComponentModel.PropertyChangedEventArgs(string.Empty));"
-            );
+            _writer.WriteLine("PropertyChanged?.Invoke(this, _allPropertiesChangedEventArgs);");
         }
         WriteBlankLine();
     }

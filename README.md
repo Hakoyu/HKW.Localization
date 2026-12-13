@@ -19,7 +19,7 @@
 </ItemGroup>
 ```
 
-> 或直接配置 `<HkwLocalizationDirectory>Lang</HkwLocalizationDirectory>`，由 `HKW.Localization.SourceGenerator` 的 `buildTransitive` 自动安全引入。
+> 或直接配置 `<HkwLocalizationDirectory>Lang</HkwLocalizationDirectory>`，由 `HKW.Localization.SourceGenerator` 的 `buildTransitive` 自动安全引入；如仅需编译期校验与外部磁盘加载而不嵌入程序集，可设置 `<HkwLocalizationAutoEmbed>false</HkwLocalizationAutoEmbed>`。
 
 ### 2. 编写嵌套 JSON 语言包
 
@@ -77,7 +77,9 @@ LocalizationManager.Default.SetCulture("en-US");
 using var scopedLang = AppLang.Create(customManager);
 ```
 
-> 对 `net5.0+` 消费方，生成器通过 `[ModuleInitializer]` 自动完成枚举注册。对于 `netstandard2.0` / .NET Framework 项目，若仅使用强类型枚举而从未触及 `AppLang` 类型，请在启动阶段显式调用 `AppLang.RegisterKeyMapping()`。
+> `LocalizationManager` 默认当前文化与 `DefaultFallbackCulture` 均为 `"en"`（与 `[LocalizationClass]` 默认 `SourceFile = "en.json"` 对齐），可按需在启动时调用 `SetCulture(...)` 或调整 `DefaultFallbackCulture`。
+>
+> 对 `net5.0+` 消费方，生成器通过 `[ModuleInitializer]` 自动完成枚举注册。对于 `netstandard2.0` / .NET Framework 项目（或由 `netstandard2.0` 共享类库定义枚举并交由 Avalonia 使用的场景），若仅使用强类型枚举而从未触及 `AppLang` 类型，请在启动阶段显式调用 `AppLang.RegisterKeyMapping()`；插件卸载场景可调用 `LocalizationKeyRegistry.UnregisterEnum<TKeyEnum>()` 释放引用。
 
 ### 5. 在 AXAML 中零反射热切换绑定
 
@@ -97,7 +99,7 @@ using var scopedLang = AppLang.Create(customManager);
 <Window loc:LocalizationBehavior.AutoFlowDirection="True" />
 ```
 
-`RegisterProvider(provider)` 与 `ILocalizationScope.Reload()` 默认在刷新快照后广播作用域变更通知（若当前语言的 `LanguageMetadata` 发生变化，还会同步广播 `LocalizationManager.CultureChanged`）。如需仅预加载但暂不广播，可调用 `RegisterProvider(provider, notify: false)` 或 `scope.Reload(notify: false)`，之后再调用 `scope.Reload()` 或 `ReloadAllScopes()`。
+`RegisterProvider(provider)` 与 `ILocalizationScope.Reload()` 默认在刷新快照后广播作用域变更通知（若当前语言的 `LanguageMetadata` 发生变化，还会同步广播 `LocalizationManager.CultureChanged`）。如需仅预加载但暂不广播，可调用 `RegisterProvider(provider, notify: false)` 或 `scope.Reload(notify: false)`，之后再调用 `scope.Reload()` 或 `ReloadAllScopes()`。`ILocalizationScope` 同时支持索引器 `scope["Common.Save"]` 与 `GetAllKeys()` 快照键枚举，`MemoryLocalizationProvider` 支持 `RemoveLanguage(...)` 与 `Clear()`。
 
 默认 `DefaultTextFormatter` 支持标准索引格式与轻量 CLDR 复数子集（内置 `zh/ja/ko/vi/th`、`fr/pt`、`ru/uk`、`pl`、`ar` 及默认西欧规则；其中东亚语言为兼容常见简化模板在精确整数 `1` 时亦允许命中 `one`），并支持复数文本中的 `#`、`\#` 与 `'#'` 字面转义。
 
@@ -111,6 +113,6 @@ using var scopedLang = AppLang.Create(customManager);
 | `HKWLOC004` | Warning | 附属语言缺失主语言中定义的键 |
 | `HKWLOC005` | Warning | 附属语言包含主语言中不存在的孤儿键 |
 | `HKWLOC006` | Warning | 未在 `AdditionalFiles` 中找到指定的主语言 JSON 文件 |
-| `HKWLOC007` | Error | `[LocalizationClass]` 标记目标非法（必须为顶层非泛型非静态 `partial class`） |
+| `HKWLOC007` | Error | `[LocalizationClass]` 标记目标非法（必须为顶层非抽象非泛型非静态 `partial class`） |
 | `HKWLOC008` | Error | 占位符索引非法或超过上限 (`[0, 31]`)，或模板大括号/复数块语法无效 |
 | `HKWLOC009` | Warning | 主语言 `SourceFile` 匹配到多个 `AdditionalFiles` 存在歧义 |

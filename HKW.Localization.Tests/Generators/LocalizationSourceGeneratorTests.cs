@@ -170,6 +170,20 @@ public class LocalizationSourceGeneratorTests
         Assert.AreEqual(4, invalidClassesResult.Diagnostics.Count(d => d.Id == "HKWLOC007"));
         Assert.IsEmpty(invalidClassesResult.GeneratedTrees);
 
+        // HKWLOC007 (abstract partial class)
+        const string abstractClassSource = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "zh-Hans.json")]
+            public abstract partial class AbstractLang;
+            """;
+        var abstractResult = RunGenerator(
+            abstractClassSource,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", """{ "Ok": "确定" }""")]
+        );
+        Assert.AreEqual(1, abstractResult.Diagnostics.Count(d => d.Id == "HKWLOC007"));
+        Assert.IsEmpty(abstractResult.GeneratedTrees);
+
         // HKWLOC009 (多个同名主文件歧义)
         const string ambiguousSource = """
             using HKW.Localization;
@@ -538,6 +552,75 @@ public class LocalizationSourceGeneratorTests
                 "Expected code generation pipeline to remain cached when only class line numbers shift."
             );
         }
+    }
+
+    [TestMethod]
+    public void Generator_NumericPrefixKeys_ShouldPreserveLeadingDigitAndCompile()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json", Scope = "NumDemo")]
+            public partial class NumLang;
+            """;
+        const string json = """
+            {
+              "123": "OneTwoThree {0}",
+              "223": "TwoTwoThree",
+              "0_item": "ZeroItem"
+            }
+            """;
+
+        var compilation = CreateCompilation(sourceCode);
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            generators: [new LocalizationSourceGenerator().AsSourceGenerator()],
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+        );
+        driver = driver.RunGeneratorsAndUpdateCompilation(
+            compilation,
+            out var outputCompilation,
+            out var genDiagnostics
+        );
+
+        Assert.IsEmpty(genDiagnostics);
+        var compileErrors = outputCompilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.IsEmpty(
+            compileErrors,
+            string.Join(Environment.NewLine, compileErrors.Select(e => e.ToString()))
+        );
+
+        var generated = driver.GetRunResult().GeneratedTrees[0].GetText().ToString();
+        Assert.IsTrue(generated.Contains("public string _123 =>"));
+        Assert.IsTrue(generated.Contains("public string Format__123(object? arg0) =>"));
+        Assert.IsTrue(generated.Contains("public string _223 =>"));
+        Assert.IsTrue(generated.Contains("public string _0_item =>"));
+        Assert.IsTrue(generated.Contains("_allPropertiesChangedEventArgs"));
+    }
+
+    [TestMethod]
+    public void Generator_AmbiguousPrimaryFiles_ShouldSelectDeterministicallyRegardlessOfInputOrder()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class DetLang;
+            """;
+
+        var fileA = new InMemoryAdditionalText(@"C:\fake\Alpha\en.json", """{ "From": "Alpha" }""");
+        var fileB = new InMemoryAdditionalText(@"C:\fake\Beta\en.json", """{ "From": "Beta" }""");
+
+        var resultAB = RunGenerator(sourceCode, [fileA, fileB]);
+        var resultBA = RunGenerator(sourceCode, [fileB, fileA]);
+
+        Assert.AreEqual(
+            resultAB.GeneratedTrees[0].GetText().ToString(),
+            resultBA.GeneratedTrees[0].GetText().ToString()
+        );
+        Assert.IsTrue(resultBA.GeneratedTrees[0].GetText().ToString().Contains("\"Alpha\""));
     }
 
     private static CSharpCompilation CreateCompilation(string sourceCode)

@@ -210,9 +210,18 @@ public static class LocalizationBehavior
     private static void DispatchApplyFlowDirection(Control control, bool isRtl)
     {
         if (Dispatcher.UIThread.CheckAccess())
-            ApplyFlowDirection(control, isRtl);
+        {
+            if (GetAutoFlowDirection(control) && control.IsAttachedToVisualTree())
+                ApplyFlowDirection(control, isRtl);
+        }
         else
-            Dispatcher.UIThread.Post(() => ApplyFlowDirection(control, isRtl));
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (GetAutoFlowDirection(control) && control.IsAttachedToVisualTree())
+                    ApplyFlowDirection(control, isRtl);
+            });
+        }
     }
 
     private static void ApplyFlowDirection(Control control, bool isRtl)

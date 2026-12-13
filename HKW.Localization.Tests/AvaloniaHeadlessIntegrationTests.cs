@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Data;
@@ -102,7 +103,8 @@ public sealed class AvaloniaHeadlessIntegrationTests
             Arg1 = new Binding { Source = 4 },
         };
         var multiBinding = (MultiBinding)extension.ProvideValue(null!);
-        Assert.HasCount(3, multiBinding.Bindings);
+        // 仅 1 个文本流绑定 + 1 个动态绑定 (Arg0 缺失槽位由静态占位直接内联处理, 无需额外 Binding)
+        Assert.HasCount(2, multiBinding.Bindings);
 
         Window? window = null;
         TextBlock? textBlock = null;
@@ -169,11 +171,12 @@ public sealed class AvaloniaHeadlessIntegrationTests
             TextBlock? enumText = null;
             TextBlock? typedText = null;
             TextBlock? argText = null;
+            var vm = new SampleViewModel { OkCount = 3 };
 
             Dispatcher.UIThread.Invoke(() =>
             {
                 panel = AvaloniaRuntimeXamlLoader.Parse<StackPanel>(xaml);
-                panel.DataContext = new SampleViewModel { OkCount = 3 };
+                panel.DataContext = vm;
                 enumText = panel.FindControl<TextBlock>("EnumText");
                 typedText = panel.FindControl<TextBlock>("TypedText");
                 argText = panel.FindControl<TextBlock>("StaticAndDynamicArgText");
@@ -187,13 +190,18 @@ public sealed class AvaloniaHeadlessIntegrationTests
             Assert.AreEqual("保存", typedText!.Text);
             Assert.AreEqual("成功 3 / 失败 9", argText!.Text);
 
+            // 验证动态 ViewModel 属性变更会实时重新格式化
+            Dispatcher.UIThread.Invoke(() => vm.OkCount = 7);
+            Dispatcher.UIThread.RunJobs();
+            Assert.AreEqual("成功 7 / 失败 9", argText.Text);
+
             LocalizationManager.Default.SetCulture("ar-SA");
             Dispatcher.UIThread.RunJobs();
 
             Assert.AreEqual(FlowDirection.RightToLeft, panel.FlowDirection);
             Assert.AreEqual("حفظ", enumText.Text);
             Assert.AreEqual("حفظ", typedText.Text);
-            Assert.AreEqual("نجاح 3 / فشل 9", argText.Text);
+            Assert.AreEqual("نجاح 7 / فشل 9", argText.Text);
 
             Dispatcher.UIThread.Invoke(() => window!.Close());
         }
@@ -281,16 +289,96 @@ public sealed class AvaloniaHeadlessIntegrationTests
         }
     }
 
-    private sealed class SampleViewModel
+    [TestMethod]
+    public void TrExtension_UnregisteredEnumEmptyKeyAndStaticOnlyArgs_ShouldBehaveSafely()
     {
-        public int OkCount { get; set; }
+        var manager = new LocalizationManager();
+        var errors = new List<LocalizationErrorEventArgs>();
+        var missingKeys = new List<MissingKeyEventArgs>();
+        manager.ErrorOccurred += (_, e) => errors.Add(e);
+        manager.MissingKeyDetected += (_, e) => missingKeys.Add(e);
+
+        manager.RegisterProvider(
+            new Providers.MemoryLocalizationProvider("StaticScope").AddLanguage(
+                new LanguageMetadata("en", "English"),
+                new Dictionary<string, string> { ["Pair"] = "{0}-{1}" }
+            )
+        );
+        AvaloniaLocalizationHost.Initialize(manager);
+
+        // 1. 未注册枚举应通过 ErrorOccurred 上报明确诊断
+        var unregisteredExt = new TrExtension(UnregisteredLangKey.ItemA) { Manager = manager };
+        _ = unregisteredExt.ProvideValue(null!);
+        Assert.IsTrue(
+            errors.Any(e => e.Message.Contains("RegisterKeyMapping", StringComparison.Ordinal))
+        );
+
+        // 2. 空键且无 Fallback 不触发 MissingKeyDetected
+        var emptyExt = new TrExtension { Manager = manager };
+        var emptyBinding = (BindingBase)emptyExt.ProvideValue(null!);
+        Window? window = null;
+        TextBlock? emptyBlock = null;
+        TextBlock? staticArgsBlock = null;
+        var staticArgsExt = new TrExtension("Pair")
+        {
+            Scope = "StaticScope",
+            Manager = manager,
+            Arg0 = "A",
+            Arg1 = 42,
+        };
+        var staticMulti = (MultiBinding)staticArgsExt.ProvideValue(null!);
+        Assert.HasCount(1, staticMulti.Bindings);
+
+        Dispatcher.UIThread.Invoke(() =>
+        {
+            emptyBlock = new TextBlock();
+            emptyBlock.Bind(TextBlock.TextProperty, emptyBinding);
+            staticArgsBlock = new TextBlock();
+            staticArgsBlock.Bind(TextBlock.TextProperty, staticMulti);
+            window = new Window
+            {
+                Content = new StackPanel { Children = { emptyBlock, staticArgsBlock } },
+            };
+            window.Show();
+        });
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.AreEqual(string.Empty, emptyBlock!.Text);
+        Assert.IsEmpty(missingKeys);
+        Assert.AreEqual("A-42", staticArgsBlock!.Text);
+
+        Dispatcher.UIThread.Invoke(() => window!.Close());
+    }
+
+    private enum UnregisteredLangKey
+    {
+        ItemA = 0,
+    }
+
+    private sealed class SampleViewModel : INotifyPropertyChanged
+    {
+        private int _okCount;
+
+        public int OkCount
+        {
+            get => _okCount;
+            set
+            {
+                if (_okCount == value)
+                    return;
+                _okCount = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(OkCount)));
+            }
+        }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
     }
 
     private sealed class HeadlessTestApplication : Application
     {
         public override void Initialize()
         {
-            // Headless tests do not load an application resource dictionary.
+            // Headless 测试无需加载应用资源字典
         }
     }
 }

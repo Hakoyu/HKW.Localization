@@ -8,6 +8,8 @@ namespace HKW.Localization.Formatting;
 /// </summary>
 public sealed class DefaultTextFormatter : ITextFormatter
 {
+    private const int MaxPluralDepth = 8;
+
     /// <summary>
     /// 全局共享的默认格式化器单例
     /// </summary>
@@ -76,7 +78,7 @@ public sealed class DefaultTextFormatter : ITextFormatter
                 template.IndexOf('{') >= 0
                 && template.IndexOf(',') >= 0
                 && template.IndexOf("plural", StringComparison.OrdinalIgnoreCase) >= 0
-                    ? ExpandPluralBlocks(template, culture, safeArgs)
+                    ? ExpandPluralBlocks(template, culture, safeArgs, depth: 0)
                     : template;
 
             formatted = string.Format(culture, processed, safeArgs);
@@ -90,8 +92,16 @@ public sealed class DefaultTextFormatter : ITextFormatter
         }
     }
 
-    private static string ExpandPluralBlocks(string template, CultureInfo culture, object?[] args)
+    private static string ExpandPluralBlocks(
+        string template,
+        CultureInfo culture,
+        object?[] args,
+        int depth
+    )
     {
+        if (depth > MaxPluralDepth)
+            throw new FormatException($"Maximum plural nesting depth ({MaxPluralDepth}) exceeded.");
+
         var sb = new StringBuilder(template.Length);
         var i = 0;
         while (i < template.Length)
@@ -126,7 +136,7 @@ public sealed class DefaultTextFormatter : ITextFormatter
                         && expanded.IndexOf(',') >= 0
                         && expanded.IndexOf("plural", StringComparison.OrdinalIgnoreCase) >= 0
                     )
-                        expanded = ExpandPluralBlocks(expanded, culture, args);
+                        expanded = ExpandPluralBlocks(expanded, culture, args, depth + 1);
                     sb.Append(expanded);
                     i = endIdx + 1;
                     continue;
@@ -240,7 +250,7 @@ public sealed class DefaultTextFormatter : ITextFormatter
         cases = [];
         closingBrace = -1;
 
-        var comma1 = text.IndexOf(',', startBrace + 1);
+        var comma1 = FindCommaBeforeCloseBrace(text, startBrace + 1);
         if (comma1 < 0)
             return false;
 
@@ -252,7 +262,7 @@ public sealed class DefaultTextFormatter : ITextFormatter
         )
             return false;
 
-        var comma2 = text.IndexOf(',', comma1 + 1);
+        var comma2 = FindCommaBeforeCloseBrace(text, comma1 + 1);
         if (comma2 < 0)
             return false;
 
@@ -392,10 +402,28 @@ public sealed class DefaultTextFormatter : ITextFormatter
         return cases[cases.Count - 1].Body;
     }
 
+    private static int FindCommaBeforeCloseBrace(string text, int startIndex)
+    {
+        for (var i = startIndex; i < text.Length; i++)
+        {
+            var ch = text[i];
+            if (ch == ',')
+                return i;
+            if (ch == '}' || ch == '{')
+                return -1;
+        }
+        return -1;
+    }
+
     private static string ResolvePluralCategory(double value, CultureInfo culture)
     {
+        if (double.IsNaN(value) || double.IsInfinity(value))
+            return "other";
+
         var abs = Math.Abs(value);
-        var isInteger = Math.Abs(abs - Math.Truncate(abs)) < 1e-9;
+        // 避免超过 long.MaxValue 边界的大浮点数强转为 long 溢出为负数
+        const double maxSafeIntDouble = 9223372036854775808.0;
+        var isInteger = abs < maxSafeIntDouble && Math.Abs(abs - Math.Truncate(abs)) < 1e-9;
         var intVal = isInteger ? (long)Math.Truncate(abs) : -1;
         var lang = culture?.TwoLetterISOLanguageName ?? string.Empty;
 

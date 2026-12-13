@@ -158,20 +158,20 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             static (opts, _) => ExtractMsBuildTarget(opts)
         );
 
-        // 3. 收集全部 JSON AdditionalFiles
-        var jsonFiles = context
+        // 3. 收集并按单文件缓存 JSON 解析结果 (使 CodeGen 与 Diagnostics 共享解析结果, 避免重复解析)
+        var parsedJsonFiles = context
             .AdditionalTextsProvider.Where(static f =>
                 f.Path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
             )
             .Select(
                 static (f, ct) =>
-                    new JsonFileSnapshot(f.Path, f.GetText(ct)?.ToString() ?? string.Empty)
+                    ParsedJsonFile.Create(f.Path, f.GetText(ct)?.ToString() ?? string.Empty)
             )
             .Collect()
-            .Select(static (arr, _) => new EquatableArray<JsonFileSnapshot>(arr));
+            .Select(static (arr, _) => new EquatableArray<ParsedJsonFile>(arr));
 
-        var codeGenCombined = codeGenClassSpecs.Combine(msbuildSpec).Combine(jsonFiles);
-        var diagnosticCombined = diagnosticClassSpecs.Combine(msbuildSpec).Combine(jsonFiles);
+        var codeGenCombined = codeGenClassSpecs.Combine(msbuildSpec).Combine(parsedJsonFiles);
+        var diagnosticCombined = diagnosticClassSpecs.Combine(msbuildSpec).Combine(parsedJsonFiles);
 
         context.RegisterSourceOutput(
             codeGenCombined.WithTrackingName("LocalizationCodeGen"),
@@ -275,6 +275,8 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             invalidReason = "class must be declared partial";
         else if (classSymbol.IsStatic)
             invalidReason = "class cannot be static";
+        else if (classSymbol.IsAbstract)
+            invalidReason = "class cannot be abstract";
         else if (classSymbol.IsGenericType)
             invalidReason = "class cannot be generic";
         else if (classSymbol.ContainingType is not null)
@@ -403,13 +405,13 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         return new DiagnosticLocationInfo(lineSpan.Path, location.SourceSpan, lineSpan.Span);
     }
 
-    private static List<JsonFileSnapshot> MatchPrimaryFiles(
+    private static List<ParsedJsonFile> MatchPrimaryFiles(
         LocalizationTarget target,
-        ImmutableArray<JsonFileSnapshot> jsonFiles
+        ImmutableArray<ParsedJsonFile> jsonFiles
     )
     {
         var normalizedTargetSuffix = target.SourceFile.Replace('\\', '/');
-        var matches = new List<JsonFileSnapshot>();
+        var matches = new List<ParsedJsonFile>();
         foreach (var f in jsonFiles)
         {
             var p = f.Path.Replace('\\', '/');
@@ -426,22 +428,30 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                 matches.Add(f);
             }
         }
+        matches.Sort(
+            static (a, b) =>
+                string.Compare(
+                    a.Path.Replace('\\', '/'),
+                    b.Path.Replace('\\', '/'),
+                    StringComparison.OrdinalIgnoreCase
+                )
+        );
         return matches;
     }
 
     private static List<GeneratedItem> CollectValidItems(
         LocalizationTarget target,
-        JsonFileSnapshot primaryFile,
-        MinimalJsonFlattener.ParseResult parsed,
+        ParsedJsonFile primaryFile,
         SourceProductionContext? diagnosticContext,
         Dictionary<string, GeneratedItem>? primaryByRawKey
     )
     {
         var primaryFileName = Path.GetFileName(primaryFile.Path);
-        var items = new List<GeneratedItem>(parsed.Entries.Count);
+        var entries = primaryFile.Entries.AsImmutableArray();
+        var items = new List<GeneratedItem>(entries.Length);
         var usedMemberNames = new HashSet<string>(StringComparer.Ordinal);
 
-        foreach (var entry in parsed.Entries)
+        foreach (var entry in entries)
         {
             var (identifier, formatSuffix) = ToCSharpIdentifier(entry.RawKey);
             var keyLoc = CreateJsonLocation(primaryFile.Path, entry.KeySpan, entry.KeyLineSpan);
@@ -523,7 +533,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
     private static void EmitSourceForTarget(
         SourceProductionContext spc,
         LocalizationTarget target,
-        ImmutableArray<JsonFileSnapshot> jsonFiles
+        ImmutableArray<ParsedJsonFile> jsonFiles
     )
     {
         if (string.IsNullOrEmpty(target.InvalidReason) is false)
@@ -534,14 +544,12 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             return;
 
         var primaryFile = matches[0];
-        var parsed = MinimalJsonFlattener.Parse(primaryFile.Content);
-        if (parsed.Succeed is false)
+        if (primaryFile.Succeed is false)
             return;
 
         var items = CollectValidItems(
             target,
             primaryFile,
-            parsed,
             diagnosticContext: null,
             primaryByRawKey: null
         );
@@ -557,7 +565,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
     private static void ReportDiagnosticsForTarget(
         SourceProductionContext spc,
         LocalizationTargetWithLocation targetWithLocation,
-        ImmutableArray<JsonFileSnapshot> jsonFiles,
+        ImmutableArray<ParsedJsonFile> jsonFiles,
         HashSet<string> validatedPrimaryPaths
     )
     {
@@ -607,27 +615,26 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
 
         var primaryFile = matches[0];
         var primaryFileName = Path.GetFileName(primaryFile.Path);
-        var parsed = MinimalJsonFlattener.Parse(primaryFile.Content);
-        if (parsed.Succeed is false)
+        if (primaryFile.Succeed is false)
         {
             var errLoc = CreateJsonLocation(
                 primaryFile.Path,
-                parsed.ErrorSpan,
-                parsed.ErrorLineSpan
+                primaryFile.ErrorSpan,
+                primaryFile.ErrorLineSpan
             );
             spc.ReportDiagnostic(
                 Diagnostic.Create(
                     DiagInvalidJson,
                     errLoc,
                     primaryFileName,
-                    parsed.ErrorMessage ?? "Unknown error"
+                    primaryFile.ErrorMessage ?? "Unknown error"
                 )
             );
             return;
         }
 
         var primaryByRawKey = new Dictionary<string, GeneratedItem>(StringComparer.Ordinal);
-        CollectValidItems(target, primaryFile, parsed, spc, primaryByRawKey);
+        CollectValidItems(target, primaryFile, spc, primaryByRawKey);
 
         // 校验同目录下的附属语言 JSON 文件 (同一主文件只校验一次以避免重复诊断)
         if (target.ValidateSiblingFiles && validatedPrimaryPaths.Add(primaryFile.Path))
@@ -651,7 +658,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         SourceProductionContext spc,
         string primaryPath,
         Dictionary<string, GeneratedItem> primaryByRawKey,
-        ImmutableArray<JsonFileSnapshot> allFiles
+        ImmutableArray<ParsedJsonFile> allFiles
     )
     {
         var primaryDir = Path.GetDirectoryName(primaryPath) ?? string.Empty;
@@ -665,20 +672,15 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                 continue;
 
             var fileName = Path.GetFileName(file.Path);
-            var siblingParsed = MinimalJsonFlattener.Parse(file.Content);
-            if (siblingParsed.Succeed is false)
+            if (file.Succeed is false)
             {
-                var errLoc = CreateJsonLocation(
-                    file.Path,
-                    siblingParsed.ErrorSpan,
-                    siblingParsed.ErrorLineSpan
-                );
+                var errLoc = CreateJsonLocation(file.Path, file.ErrorSpan, file.ErrorLineSpan);
                 spc.ReportDiagnostic(
                     Diagnostic.Create(
                         DiagInvalidJson,
                         errLoc,
                         fileName,
-                        siblingParsed.ErrorMessage ?? "Unknown error"
+                        file.ErrorMessage ?? "Unknown error"
                     )
                 );
                 continue;
@@ -687,7 +689,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             var siblingMap = new Dictionary<string, MinimalJsonFlattener.JsonEntry>(
                 StringComparer.Ordinal
             );
-            foreach (var e in siblingParsed.Entries)
+            foreach (var e in file.Entries)
                 siblingMap[e.RawKey] = e;
 
             var fileStartLoc = CreateJsonLocation(
@@ -949,7 +951,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         closingBrace = -1;
         error = null;
 
-        var comma1 = text.IndexOf(',', startBrace + 1);
+        var comma1 = FindCommaBeforeCloseBrace(text, startBrace + 1);
         if (comma1 < 0)
             return false;
 
@@ -957,7 +959,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         if (string.IsNullOrEmpty(idxToken))
             return false;
 
-        var comma2 = text.IndexOf(',', comma1 + 1);
+        var comma2 = FindCommaBeforeCloseBrace(text, comma1 + 1);
         if (comma2 < 0)
             return false;
 
@@ -1085,26 +1087,49 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         return false;
     }
 
+    private static int FindCommaBeforeCloseBrace(string text, int startIndex)
+    {
+        for (var i = startIndex; i < text.Length; i++)
+        {
+            var ch = text[i];
+            if (ch == ',')
+                return i;
+            if (ch == '}' || ch == '{')
+                return -1;
+        }
+        return -1;
+    }
+
     private static (string Identifier, string FormatSuffix) ToCSharpIdentifier(string rawKey)
     {
-        var sb = new StringBuilder(rawKey.Length);
+        var sb = new StringBuilder(rawKey.Length + 1);
         for (var i = 0; i < rawKey.Length; i++)
         {
             var ch = rawKey[i];
             if (i == 0)
             {
                 if (SyntaxFacts.IsIdentifierStartCharacter(ch))
+                {
                     sb.Append(ch);
-                else
+                }
+                else if (SyntaxFacts.IsIdentifierPartCharacter(ch))
+                {
+                    // 首字符为数字等合法标识符续字符时保留字符并补下划线前缀 (如 "123" -> "_123")
                     sb.Append('_');
+                    sb.Append(ch);
+                }
+                else
+                {
+                    sb.Append('_');
+                }
             }
             else if (SyntaxFacts.IsIdentifierPartCharacter(ch))
                 sb.Append(ch);
             else
                 sb.Append('_');
         }
-        if (sb.Length == 0 || char.IsDigit(sb[0]))
-            sb.Insert(0, '_');
+        if (sb.Length == 0)
+            sb.Append('_');
 
         var candidate = sb.ToString();
         if (SyntaxFacts.GetKeywordKind(candidate) != SyntaxKind.None)
@@ -1326,18 +1351,54 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         }
     }
 
-    private sealed class JsonFileSnapshot : IEquatable<JsonFileSnapshot>
+    private sealed class ParsedJsonFile : IEquatable<ParsedJsonFile>
     {
         public string Path { get; }
-        public string Content { get; }
+        public bool Succeed { get; }
+        public string? ErrorMessage { get; }
+        public TextSpan ErrorSpan { get; }
+        public LinePositionSpan ErrorLineSpan { get; }
+        public EquatableArray<MinimalJsonFlattener.JsonEntry> Entries { get; }
 
-        public JsonFileSnapshot(string path, string content)
+        private ParsedJsonFile(
+            string path,
+            bool succeed,
+            string? errorMessage,
+            TextSpan errorSpan,
+            LinePositionSpan errorLineSpan,
+            EquatableArray<MinimalJsonFlattener.JsonEntry> entries
+        )
         {
             Path = path;
-            Content = content;
+            Succeed = succeed;
+            ErrorMessage = errorMessage;
+            ErrorSpan = errorSpan;
+            ErrorLineSpan = errorLineSpan;
+            Entries = entries;
         }
 
-        public bool Equals(JsonFileSnapshot? other)
+        public static ParsedJsonFile Create(string path, string content)
+        {
+            var parsed = MinimalJsonFlattener.Parse(content);
+            var entries = parsed.Succeed
+                ? new EquatableArray<MinimalJsonFlattener.JsonEntry>(
+                    parsed.Entries.ToImmutableArray()
+                )
+                : new EquatableArray<MinimalJsonFlattener.JsonEntry>(
+                    ImmutableArray<MinimalJsonFlattener.JsonEntry>.Empty
+                );
+
+            return new ParsedJsonFile(
+                path,
+                parsed.Succeed,
+                parsed.ErrorMessage,
+                parsed.ErrorSpan,
+                parsed.ErrorLineSpan,
+                entries
+            );
+        }
+
+        public bool Equals(ParsedJsonFile? other)
         {
             if (other is null)
                 return false;
@@ -1345,17 +1406,27 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                 return true;
 
             return string.Equals(Path, other.Path, StringComparison.Ordinal)
-                && string.Equals(Content, other.Content, StringComparison.Ordinal);
+                && Succeed == other.Succeed
+                && string.Equals(ErrorMessage, other.ErrorMessage, StringComparison.Ordinal)
+                && ErrorSpan.Equals(other.ErrorSpan)
+                && ErrorLineSpan.Equals(other.ErrorLineSpan)
+                && Entries.Equals(other.Entries);
         }
 
-        public override bool Equals(object? obj) => obj is JsonFileSnapshot other && Equals(other);
+        public override bool Equals(object? obj) => obj is ParsedJsonFile other && Equals(other);
 
         public override int GetHashCode()
         {
             unchecked
             {
                 var hash = StringComparer.Ordinal.GetHashCode(Path);
-                hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(Content);
+                hash = (hash * 397) ^ Succeed.GetHashCode();
+                hash =
+                    (hash * 397)
+                    ^ (ErrorMessage is null ? 0 : StringComparer.Ordinal.GetHashCode(ErrorMessage));
+                hash = (hash * 397) ^ ErrorSpan.GetHashCode();
+                hash = (hash * 397) ^ ErrorLineSpan.GetHashCode();
+                hash = (hash * 397) ^ Entries.GetHashCode();
                 return hash;
             }
         }

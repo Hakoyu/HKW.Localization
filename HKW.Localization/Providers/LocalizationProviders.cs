@@ -118,6 +118,18 @@ public sealed class EmbeddedJsonLocalizationProvider
                     var content = reader.ReadToEnd();
                     var fallbackCode = ExtractCultureCodeFromResourceName(resName);
                     var pack = JsonLanguageParser.Parse(content, fallbackCode, isExternal: false);
+                    if (_packs.ContainsKey(pack.Metadata.CultureCode))
+                    {
+                        Volatile
+                            .Read(ref _errorReporter)
+                            ?.Invoke(
+                                new LocalizationErrorEventArgs(
+                                    Scope,
+                                    resName,
+                                    $"Duplicate embedded localization culture '{pack.Metadata.CultureCode}' from '{resName}' overwrote a previous resource. Specify resourcePrefix to disambiguate."
+                                )
+                            );
+                    }
                     _packs[pack.Metadata.CultureCode] = pack;
                 }
                 catch (Exception ex)
@@ -172,7 +184,10 @@ public sealed class FileSystemJsonLocalizationProvider
     private FileSystemWatcher? _watcher;
     private Timer? _debounceTimer;
     private readonly ManualResetEventSlim _callbacksIdle = new(initialState: true);
+    private readonly AsyncLocal<bool> _isInCallback = new();
     private int _activeCallbacks;
+    private bool _callbacksIdleDisposed;
+    private bool _disposedByCallback;
     private Action<LocalizationErrorEventArgs>? _errorReporter;
     private bool _disposed;
 
@@ -369,7 +384,7 @@ public sealed class FileSystemJsonLocalizationProvider
             if (Directory.Exists(_directoryPath) is false)
                 return false;
 
-            _watcher = new FileSystemWatcher(_directoryPath, "*.json")
+            _watcher = new FileSystemWatcher(_directoryPath, "*.*")
             {
                 NotifyFilter =
                     NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
@@ -385,9 +400,21 @@ public sealed class FileSystemJsonLocalizationProvider
         }
     }
 
-    private void OnWatcherEvent(object sender, FileSystemEventArgs e) => ScheduleTrailingReload();
+    private static bool IsJsonFileName(string? name) =>
+        string.IsNullOrEmpty(name) is false
+        && name!.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
 
-    private void OnWatcherRenamed(object sender, RenamedEventArgs e) => ScheduleTrailingReload();
+    private void OnWatcherEvent(object sender, FileSystemEventArgs e)
+    {
+        if (IsJsonFileName(e.Name))
+            ScheduleTrailingReload();
+    }
+
+    private void OnWatcherRenamed(object sender, RenamedEventArgs e)
+    {
+        if (IsJsonFileName(e.Name) || IsJsonFileName(e.OldName))
+            ScheduleTrailingReload();
+    }
 
     private void OnWatcherError(object sender, ErrorEventArgs e)
     {
@@ -464,15 +491,30 @@ public sealed class FileSystemJsonLocalizationProvider
 
     private void ExitCallback()
     {
+        var shouldDisposeEvent = false;
         lock (_watcherLock)
         {
             if (Interlocked.Decrement(ref _activeCallbacks) == 0)
-                _callbacksIdle.Set();
+            {
+                if (_callbacksIdleDisposed is false)
+                    _callbacksIdle.Set();
+
+                if (_disposedByCallback && _callbacksIdleDisposed is false)
+                {
+                    _callbacksIdleDisposed = true;
+                    shouldDisposeEvent = true;
+                }
+            }
         }
+
+        if (shouldDisposeEvent)
+            _callbacksIdle.Dispose();
     }
 
     private void InvokeExternalChangedEntered()
     {
+        var previousInCallback = _isInCallback.Value;
+        _isInCallback.Value = true;
         try
         {
             if (Volatile.Read(ref _disposed))
@@ -499,23 +541,26 @@ public sealed class FileSystemJsonLocalizationProvider
         }
         finally
         {
+            _isInCallback.Value = previousInCallback;
             ExitCallback();
         }
     }
 
     /// <summary>
-    /// 释放文件监视器与防抖定时器资源 (等待正在执行的热重载回调完成后返回)
+    /// 释放文件监视器与防抖定时器资源 (等待正在执行的热重载回调完成后返回; 回调内重入调用不会自死锁)
     /// </summary>
     public void Dispose()
     {
         FileSystemWatcher? watcher;
         Timer? timer;
 
+        var reentrant = _isInCallback.Value;
         lock (_watcherLock)
         {
             if (_disposed)
                 return;
             _disposed = true;
+            _disposedByCallback = reentrant;
             watcher = _watcher;
             _watcher = null;
             timer = _debounceTimer;
@@ -535,13 +580,34 @@ public sealed class FileSystemJsonLocalizationProvider
 
         if (timer is not null)
         {
-            using var timerDisposed = new ManualResetEvent(false);
-            if (timer.Dispose(timerDisposed))
-                timerDisposed.WaitOne();
+            if (reentrant)
+            {
+                timer.Dispose();
+            }
+            else
+            {
+                using var timerDisposed = new ManualResetEvent(false);
+                if (timer.Dispose(timerDisposed))
+                    timerDisposed.WaitOne();
+            }
         }
 
+        if (reentrant)
+            return;
+
         _callbacksIdle.Wait();
-        _callbacksIdle.Dispose();
+        var shouldDisposeEvent = false;
+        lock (_watcherLock)
+        {
+            if (_callbacksIdleDisposed is false)
+            {
+                _callbacksIdleDisposed = true;
+                shouldDisposeEvent = true;
+            }
+        }
+
+        if (shouldDisposeEvent)
+            _callbacksIdle.Dispose();
     }
 }
 
@@ -606,6 +672,29 @@ public sealed class MemoryLocalizationProvider : ILocalizationProvider
             _tables[metadata.CultureCode] = (metadata, copy);
         }
         return this;
+    }
+
+    /// <summary>
+    /// 移除指定文化代码的内存翻译表
+    /// </summary>
+    /// <param name="cultureCode">区域文化代码</param>
+    /// <returns>若成功移除返回 true, 否则返回 false</returns>
+    public bool RemoveLanguage(string cultureCode)
+    {
+        if (string.IsNullOrWhiteSpace(cultureCode))
+            return false;
+
+        lock (_lock)
+            return _tables.Remove(cultureCode.Trim());
+    }
+
+    /// <summary>
+    /// 清空此内存数据源中的全部语言表
+    /// </summary>
+    public void Clear()
+    {
+        lock (_lock)
+            _tables.Clear();
     }
 
     /// <summary>

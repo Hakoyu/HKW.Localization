@@ -74,6 +74,17 @@ public static class LocalizationKeyRegistry
     }
 
     /// <summary>
+    /// 注销已注册的强类型本地化键枚举映射 (适用于插件热卸载等需要释放类型引用的场景)
+    /// </summary>
+    /// <typeparam name="TKeyEnum">要注销的强类型键枚举类型</typeparam>
+    /// <returns>若成功移除返回 true, 否则返回 false</returns>
+    public static bool UnregisterEnum<TKeyEnum>()
+        where TKeyEnum : struct, Enum
+    {
+        return Adapters.TryRemove(typeof(TKeyEnum), out _);
+    }
+
+    /// <summary>
     /// 尝试解析已注册枚举键对应的作用域名称, 原始展平键名与主语言回退原文
     /// </summary>
     /// <param name="key">本地化键枚举值</param>

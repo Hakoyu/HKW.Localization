@@ -53,12 +53,33 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
     /// </summary>
     public override object ProvideValue(IServiceProvider serviceProvider)
     {
-        var argBindings = CollectArgs();
-        if (argBindings.Count == 0)
+        var argPlan = CollectArgPlan();
+        if (argPlan.SlotCount == 0)
             return ResolveObservable().ToBinding();
 
         var (scope, observable) = ResolveBindingParts();
         var textBinding = observable.ToBinding();
+
+        // 若全部参数均为静态常量, 直接使用单值转换器避免为每个静态参数创建额外 Binding 订阅
+        if (argPlan.DynamicBindings.Count == 0)
+        {
+            var staticArgs = argPlan.StaticValues;
+            var singleMulti = new MultiBinding
+            {
+                Converter = new FuncMultiValueConverter<object?, string>(values =>
+                {
+                    var templateRaw = SanitizeBindingValue(values.FirstOrDefault());
+                    var template = templateRaw?.ToString() ?? string.Empty;
+                    return scope.FormatTemplate(template, staticArgs);
+                }),
+            };
+            singleMulti.Bindings.Add(textBinding);
+            return singleMulti;
+        }
+
+        var slotCount = argPlan.SlotCount;
+        var slotIsDynamic = argPlan.SlotIsDynamic;
+        var staticValues = argPlan.StaticValues;
         var multi = new MultiBinding
         {
             Converter = new FuncMultiValueConverter<object?, string>(values =>
@@ -69,16 +90,29 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
 
                 var templateRaw = SanitizeBindingValue(list[0]);
                 var template = templateRaw?.ToString() ?? string.Empty;
-                var args = new object?[list.Count - 1];
-                for (var i = 1; i < list.Count; i++)
-                    args[i - 1] = SanitizeBindingValue(list[i]);
+                var args = new object?[slotCount];
+                var dynamicIdx = 1;
+                for (var i = 0; i < slotCount; i++)
+                {
+                    if (slotIsDynamic[i])
+                    {
+                        args[i] =
+                            dynamicIdx < list.Count
+                                ? SanitizeBindingValue(list[dynamicIdx++])
+                                : string.Empty;
+                    }
+                    else
+                    {
+                        args[i] = staticValues[i];
+                    }
+                }
 
                 return scope.FormatTemplate(template, args);
             }),
         };
 
         multi.Bindings.Add(textBinding);
-        foreach (var b in argBindings)
+        foreach (var b in argPlan.DynamicBindings)
             multi.Bindings.Add(b);
         return multi;
     }
@@ -94,7 +128,12 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
         return value;
     }
 
-    private List<BindingBase> CollectArgs()
+    private (
+        int SlotCount,
+        bool[] SlotIsDynamic,
+        object?[] StaticValues,
+        List<BindingBase> DynamicBindings
+    ) CollectArgPlan()
     {
         var args = new[] { Arg0, Arg1, Arg2, Arg3 };
         var lastIndex = -1;
@@ -108,19 +147,29 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
         }
 
         if (lastIndex < 0)
-            return [];
+            return (0, [], [], []);
 
         // 保留参数槽位, 防止仅设置 Arg1 时被错误压缩为格式化参数 {0}
-        var list = new List<BindingBase>(lastIndex + 1);
-        for (var i = 0; i <= lastIndex; i++)
+        var slotCount = lastIndex + 1;
+        var slotIsDynamic = new bool[slotCount];
+        var staticValues = new object?[slotCount];
+        var dynamicBindings = new List<BindingBase>();
+
+        for (var i = 0; i < slotCount; i++)
         {
             var arg = args[i];
             if (arg is BindingBase binding)
-                list.Add(binding);
+            {
+                slotIsDynamic[i] = true;
+                dynamicBindings.Add(binding);
+            }
             else
-                list.Add(new Binding { Source = arg ?? string.Empty });
+            {
+                slotIsDynamic[i] = false;
+                staticValues[i] = arg ?? string.Empty;
+            }
         }
-        return list;
+        return (slotCount, slotIsDynamic, staticValues, dynamicBindings);
     }
 }
 
@@ -165,26 +214,45 @@ public sealed class TrExtension : LocalizedTextExtensionBase
         Key = key;
     }
 
-    private (string ScopeName, string RawKey, string FallbackText) ResolveEntry()
+    private (string ScopeName, string RawKey, string FallbackText, bool IsEmpty) ResolveEntry(
+        LocalizationManager manager
+    )
     {
-        if (
-            Key is Enum enumKey
-            && LocalizationKeyRegistry.TryResolve(
-                enumKey,
-                out var registeredScope,
-                out var registeredKey,
-                out var registeredFallback
-            )
-        )
+        if (Key is Enum enumKey)
         {
-            var resolvedScope = string.IsNullOrWhiteSpace(Scope) ? registeredScope : Scope.Trim();
-            var resolvedFallback = Fallback ?? registeredFallback;
-            return (resolvedScope, registeredKey, resolvedFallback);
+            if (
+                LocalizationKeyRegistry.TryResolve(
+                    enumKey,
+                    out var registeredScope,
+                    out var registeredKey,
+                    out var registeredFallback
+                )
+            )
+            {
+                var resolvedScope = string.IsNullOrWhiteSpace(Scope)
+                    ? registeredScope
+                    : Scope.Trim();
+                var resolvedFallback = Fallback ?? registeredFallback;
+                return (resolvedScope, registeredKey, resolvedFallback, false);
+            }
+
+            var enumTypeName = enumKey.GetType().FullName ?? enumKey.GetType().Name;
+            var fallbackScope = string.IsNullOrWhiteSpace(Scope) ? "Default" : Scope.Trim();
+            manager.ReportError(
+                new LocalizationErrorEventArgs(
+                    fallbackScope,
+                    enumTypeName,
+                    $"Localization key enum '{enumTypeName}' is not registered in LocalizationKeyRegistry. If it is declared in a netstandard2.0 assembly, call RegisterKeyMapping() during startup."
+                )
+            );
+            var enumString = enumKey.ToString();
+            return (fallbackScope, enumString, Fallback ?? enumString, false);
         }
 
         var keyString = Key?.ToString() ?? string.Empty;
         var finalScope = string.IsNullOrWhiteSpace(Scope) ? "Default" : Scope.Trim();
-        return (finalScope, keyString, Fallback ?? keyString);
+        var isEmpty = string.IsNullOrEmpty(keyString) && Fallback is null;
+        return (finalScope, keyString, Fallback ?? keyString, isEmpty);
     }
 
     /// <summary>
@@ -195,9 +263,11 @@ public sealed class TrExtension : LocalizedTextExtensionBase
         IObservable<string> Observable
     ) ResolveBindingParts()
     {
-        var (scopeName, rawKey, fallbackText) = ResolveEntry();
         var manager = Manager ?? LocalizationManager.Default;
+        var (scopeName, rawKey, fallbackText, isEmpty) = ResolveEntry(manager);
         var scope = manager.GetScope(scopeName);
+        if (isEmpty)
+            return (scope, EmptyTextObservable.Instance);
         return (scope, scope.Observe(rawKey, fallbackText));
     }
 
@@ -206,8 +276,8 @@ public sealed class TrExtension : LocalizedTextExtensionBase
     /// </summary>
     protected override ILocalizationScope ResolveScope()
     {
-        var (scopeName, _, _) = ResolveEntry();
         var manager = Manager ?? LocalizationManager.Default;
+        var (scopeName, _, _, _) = ResolveEntry(manager);
         return manager.GetScope(scopeName);
     }
 
@@ -218,6 +288,26 @@ public sealed class TrExtension : LocalizedTextExtensionBase
     {
         var (_, observable) = ResolveBindingParts();
         return observable;
+    }
+
+    private sealed class EmptyTextObservable : IObservable<string>
+    {
+        public static EmptyTextObservable Instance { get; } = new();
+
+        public IDisposable Subscribe(IObserver<string> observer)
+        {
+            if (observer is null)
+                throw new ArgumentNullException(nameof(observer));
+            observer.OnNext(string.Empty);
+            return EmptyDisposable.Instance;
+        }
+
+        private sealed class EmptyDisposable : IDisposable
+        {
+            public static EmptyDisposable Instance { get; } = new();
+
+            public void Dispose() { }
+        }
     }
 }
 

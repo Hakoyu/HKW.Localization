@@ -24,14 +24,16 @@ public sealed class LocalizationManager
     );
 #if NET10_0_OR_GREATER
     private readonly Lock _stateLock = new();
+    private readonly Lock _metadataLock = new();
 #else
     private readonly object _stateLock = new();
+    private readonly object _metadataLock = new();
 #endif
-    private string _currentCultureCode = "zh-Hans";
-    private CultureInfo _currentCultureInfo = TryGetCultureInfo("zh-Hans");
+    private string _currentCultureCode = "en";
+    private CultureInfo _currentCultureInfo = TryGetCultureInfo("en");
     private LanguageMetadata? _currentLanguageMetadata;
-    private string _defaultFallbackCulture = "zh-Hans";
-    private long _cultureVersion;
+    private string _defaultFallbackCulture = "en";
+    private long _notificationVersion;
     private ITextFormatter _formatter = DefaultTextFormatter.Instance;
     private ILocalizationDispatcher? _dispatcher;
 
@@ -55,7 +57,7 @@ public sealed class LocalizationManager
     }
 
     /// <summary>
-    /// 默认回退文化代码 (所有回退链的最终兜底语言, 默认 "zh-Hans")
+    /// 默认回退文化代码 (所有回退链的最终兜底语言, 默认 "en")
     /// </summary>
     public string DefaultFallbackCulture
     {
@@ -153,10 +155,11 @@ public sealed class LocalizationManager
     {
         if (provider is null)
             throw new ArgumentNullException(nameof(provider));
+        var scopeName = NormalizeScopeName(provider.Scope, nameof(provider));
         if (provider is ILocalizationErrorSource errorSource)
             errorSource.SetErrorReporter(RaiseError);
 
-        var scope = GetOrCreateInternalScope(provider.Scope);
+        var scope = GetOrCreateInternalScope(scopeName);
         scope.AddProvider(provider);
         var metadataChanged = RefreshCurrentLanguageMetadataWithChangeDetection(out var metadata);
         if (notify)
@@ -174,8 +177,11 @@ public sealed class LocalizationManager
     {
         if (provider is null)
             throw new ArgumentNullException(nameof(provider));
+        if (string.IsNullOrWhiteSpace(provider.Scope))
+            return false;
 
-        if (_scopes.TryGetValue(provider.Scope, out var scope) is false)
+        var scopeName = provider.Scope.Trim();
+        if (_scopes.TryGetValue(scopeName, out var scope) is false)
             return false;
 
         if (scope.RemoveProvider(provider) is false)
@@ -187,6 +193,13 @@ public sealed class LocalizationManager
         var metadataChanged = RefreshCurrentLanguageMetadataWithChangeDetection(out var metadata);
         scope.NotifyAfterSnapshotChange(notifyManager: metadataChanged, metadata);
         return true;
+    }
+
+    private static string NormalizeScopeName(string? scopeName, string paramName)
+    {
+        if (string.IsNullOrWhiteSpace(scopeName))
+            throw new ArgumentException("Scope name cannot be null or whitespace.", paramName);
+        return scopeName!.Trim();
     }
 
     /// <summary>
@@ -278,10 +291,10 @@ public sealed class LocalizationManager
 
             _currentCultureCode = resolvedCode;
             _currentCultureInfo = cultureInfo;
-            version = Interlocked.Increment(ref _cultureVersion);
+            version = Interlocked.Increment(ref _notificationVersion);
         }
 
-        var metadata = RefreshCurrentLanguageMetadata(resolvedCode);
+        var metadata = RefreshCurrentLanguageMetadata();
         var args = new CultureChangedEventArgs(oldCode, resolvedCode, cultureInfo, metadata);
 
         foreach (var scope in _scopes.Values)
@@ -289,7 +302,7 @@ public sealed class LocalizationManager
 
         DispatchNotification(() =>
         {
-            if (Volatile.Read(ref _cultureVersion) != version)
+            if (Volatile.Read(ref _notificationVersion) != version)
                 return;
 
             foreach (var scope in _scopes.Values)
@@ -305,17 +318,24 @@ public sealed class LocalizationManager
     /// </summary>
     public void ReloadAllScopes()
     {
-        var (code, info, version) = GetCurrentCultureStateWithVersion();
-
         foreach (var scope in _scopes.Values)
             scope.RebuildSnapshotFromManager(invalidateProviderCache: true);
 
-        var metadata = RefreshCurrentLanguageMetadata(code);
+        var metadata = RefreshCurrentLanguageMetadata();
+        string code;
+        CultureInfo info;
+        long version;
+        lock (_stateLock)
+        {
+            code = _currentCultureCode;
+            info = _currentCultureInfo;
+            version = Interlocked.Increment(ref _notificationVersion);
+        }
         var args = new CultureChangedEventArgs(code, code, info, metadata);
 
         DispatchNotification(() =>
         {
-            if (Volatile.Read(ref _cultureVersion) != version)
+            if (Volatile.Read(ref _notificationVersion) != version)
                 return;
 
             foreach (var scope in _scopes.Values)
@@ -485,6 +505,29 @@ public sealed class LocalizationManager
             dash = parent.LastIndexOf('-');
         }
 
+        // 同语言族回退 (使用已发现语言表匹配如 fr-CA -> fr -> fr-FR, ar-EG -> ar -> ar-SA)
+        var primaryLanguage = ExtractPrimaryLanguageSubtag(cultureCode);
+        if (string.IsNullOrEmpty(primaryLanguage) is false)
+        {
+            var familyMatches = new List<string>();
+            foreach (var candidateCode in resolvedMetaMap.Keys)
+            {
+                if (
+                    string.Equals(
+                        ExtractPrimaryLanguageSubtag(candidateCode),
+                        primaryLanguage,
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                )
+                {
+                    familyMatches.Add(candidateCode);
+                }
+            }
+            familyMatches.Sort(StringComparer.OrdinalIgnoreCase);
+            foreach (var match in familyMatches)
+                AddIfNew(match);
+        }
+
         if (includeDefault)
             AddIfNew(DefaultFallbackCulture);
 
@@ -500,7 +543,20 @@ public sealed class LocalizationManager
     internal (string Code, CultureInfo Info, long Version) GetCurrentCultureStateWithVersion()
     {
         lock (_stateLock)
-            return (_currentCultureCode, _currentCultureInfo, Volatile.Read(ref _cultureVersion));
+            return (
+                _currentCultureCode,
+                _currentCultureInfo,
+                Volatile.Read(ref _notificationVersion)
+            );
+    }
+
+    internal (string Code, CultureInfo Info, long Version) AdvanceNotificationVersion()
+    {
+        lock (_stateLock)
+        {
+            var version = Interlocked.Increment(ref _notificationVersion);
+            return (_currentCultureCode, _currentCultureInfo, version);
+        }
     }
 
     internal void RaiseMissingKey(string scope, string cultureCode, string key, string fallback)
@@ -509,6 +565,17 @@ public sealed class LocalizationManager
             this,
             new MissingKeyEventArgs(scope, cultureCode, key, fallback)
         );
+    }
+
+    /// <summary>
+    /// 上报一条本地化运行时诊断错误事件 (供扩展适配层或外部数据源调用)
+    /// </summary>
+    /// <param name="args">错误诊断事件参数</param>
+    public void ReportError(LocalizationErrorEventArgs args)
+    {
+        if (args is null)
+            throw new ArgumentNullException(nameof(args));
+        RaiseError(args);
     }
 
     internal void RaiseError(LocalizationErrorEventArgs args)
@@ -555,25 +622,31 @@ public sealed class LocalizationManager
         }
     }
 
-    internal LanguageMetadata? RefreshCurrentLanguageMetadata(string? cultureCode = null)
+    internal LanguageMetadata? RefreshCurrentLanguageMetadata()
     {
-        var code = cultureCode ?? CurrentCultureCode;
-        var metadata = FindLanguageMetadata(code);
-        Volatile.Write(ref _currentLanguageMetadata, metadata);
-        return metadata;
+        lock (_metadataLock)
+        {
+            var code = CurrentCultureCode;
+            var metadata = FindLanguageMetadata(code);
+            Volatile.Write(ref _currentLanguageMetadata, metadata);
+            return metadata;
+        }
     }
 
     internal bool RefreshCurrentLanguageMetadataWithChangeDetection(out LanguageMetadata? metadata)
     {
-        var code = CurrentCultureCode;
-        metadata = FindLanguageMetadata(code);
-        var previous = Interlocked.Exchange(ref _currentLanguageMetadata, metadata);
-        return AreMetadataEqual(previous, metadata) is false;
+        lock (_metadataLock)
+        {
+            var code = CurrentCultureCode;
+            metadata = FindLanguageMetadata(code);
+            var previous = Interlocked.Exchange(ref _currentLanguageMetadata, metadata);
+            return AreMetadataEqual(previous, metadata) is false;
+        }
     }
 
     internal void NotifyManagerMetadataChanged(LanguageMetadata? metadata)
     {
-        var (code, info, version) = GetCurrentCultureStateWithVersion();
+        var (code, info, version) = AdvanceNotificationVersion();
         var args = new CultureChangedEventArgs(
             code,
             code,
@@ -582,7 +655,7 @@ public sealed class LocalizationManager
         );
         DispatchNotification(() =>
         {
-            if (Volatile.Read(ref _cultureVersion) != version)
+            if (Volatile.Read(ref _notificationVersion) != version)
                 return;
 
             InvokeCultureChangedHandlers(CultureChanged, this, args, scopeName: string.Empty);
@@ -669,44 +742,23 @@ public sealed class LocalizationManager
 
     private LanguageMetadata? FindLanguageMetadata(string cultureCode)
     {
-        LanguageMetadata? matched = null;
-        var matchedPriority = int.MinValue;
-        var matchedScope = string.Empty;
+        var map = BuildLanguageMetadataMap();
+        if (map.TryGetValue(cultureCode, out var exact))
+            return exact;
 
-        foreach (var scope in _scopes.Values.OrderBy(s => s.ScopeName, StringComparer.Ordinal))
+        foreach (
+            var candidate in BuildFallbackChain(
+                cultureCode,
+                includeDefault: false,
+                metadataMap: map
+            )
+        )
         {
-            foreach (var entry in scope.DiscoverLanguagesWithPriority())
-            {
-                if (
-                    string.Equals(
-                        entry.Metadata.CultureCode,
-                        cultureCode,
-                        StringComparison.OrdinalIgnoreCase
-                    )
-                    is false
-                )
-                    continue;
-
-                if (
-                    matched is null
-                    || ShouldReplaceMetadata(
-                        matched,
-                        matchedPriority,
-                        matchedScope,
-                        entry.Metadata,
-                        entry.Priority,
-                        scope.ScopeName
-                    )
-                )
-                {
-                    matched = entry.Metadata;
-                    matchedPriority = entry.Priority;
-                    matchedScope = scope.ScopeName;
-                }
-            }
+            if (map.TryGetValue(candidate, out var fallbackMeta))
+                return fallbackMeta;
         }
 
-        return matched;
+        return null;
     }
 
     private LocalizationScope GetOrCreateInternalScope(string scopeName)
@@ -877,7 +929,9 @@ public sealed class LocalizationManager
             LanguageMetadata? metadata = null
         )
         {
-            var (code, info, version) = _manager.GetCurrentCultureStateWithVersion();
+            var (code, info, version) = notifyManager
+                ? _manager.AdvanceNotificationVersion()
+                : _manager.GetCurrentCultureStateWithVersion();
             var args = new CultureChangedEventArgs(
                 code,
                 code,
@@ -886,7 +940,7 @@ public sealed class LocalizationManager
             );
             _manager.DispatchNotification(() =>
             {
-                if (Volatile.Read(ref _manager._cultureVersion) != version)
+                if (Volatile.Read(ref _manager._notificationVersion) != version)
                     return;
 
                 RaiseCultureChanged(args);
@@ -905,6 +959,14 @@ public sealed class LocalizationManager
         public void RaiseCultureChanged(CultureChangedEventArgs args)
         {
             _manager.InvokeCultureChangedHandlers(CultureChanged, this, args, ScopeName);
+        }
+
+        public string this[string key] => Get(key, key);
+
+        public IReadOnlyCollection<string> GetAllKeys()
+        {
+            var snap = Volatile.Read(ref _snapshot);
+            return snap.Keys.ToArray();
         }
 
         public bool TryGet(string key, out string value)
@@ -969,7 +1031,22 @@ public sealed class LocalizationManager
                 return formatted;
             }
 
-            return formatter.Format(template, culture, args);
+            try
+            {
+                return formatter.Format(template, culture, args);
+            }
+            catch (FormatException ex)
+            {
+                _manager.RaiseError(
+                    new LocalizationErrorEventArgs(
+                        ScopeName,
+                        source,
+                        $"Failed to format template for '{source}': {ex.Message}",
+                        ex
+                    )
+                );
+                return template;
+            }
         }
 
         public IObservable<string> Observe(string key, string fallback) =>

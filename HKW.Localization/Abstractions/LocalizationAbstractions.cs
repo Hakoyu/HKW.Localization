@@ -385,6 +385,17 @@ public interface ILocalizationScope
     bool TryGet(string key, out string value);
 
     /// <summary>
+    /// 索引器查询当前作用域本地化文本, 未命中时回退为键名本身
+    /// </summary>
+    /// <param name="key">展平后的键名</param>
+    string this[string key] { get; }
+
+    /// <summary>
+    /// 获取当前快照中已加载的全部本地化键集合
+    /// </summary>
+    IReadOnlyCollection<string> GetAllKeys();
+
+    /// <summary>
     /// 重新加载本作用域的所有数据源快照并广播通知
     /// </summary>
     void Reload();

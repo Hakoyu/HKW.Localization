@@ -35,7 +35,7 @@ internal static class MinimalJsonFlattener
         }
     }
 
-    public sealed class JsonEntry
+    public sealed class JsonEntry : IEquatable<JsonEntry>
     {
         public string RawKey { get; }
         public string Value { get; }
@@ -59,6 +59,37 @@ internal static class MinimalJsonFlattener
             KeyLineSpan = keyLineSpan;
             ValueSpan = valueSpan;
             ValueLineSpan = valueLineSpan;
+        }
+
+        public bool Equals(JsonEntry? other)
+        {
+            if (other is null)
+                return false;
+            if (ReferenceEquals(this, other))
+                return true;
+
+            return string.Equals(RawKey, other.RawKey, StringComparison.Ordinal)
+                && string.Equals(Value, other.Value, StringComparison.Ordinal)
+                && KeySpan.Equals(other.KeySpan)
+                && KeyLineSpan.Equals(other.KeyLineSpan)
+                && ValueSpan.Equals(other.ValueSpan)
+                && ValueLineSpan.Equals(other.ValueLineSpan);
+        }
+
+        public override bool Equals(object? obj) => obj is JsonEntry other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var hash = StringComparer.Ordinal.GetHashCode(RawKey);
+                hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(Value);
+                hash = (hash * 397) ^ KeySpan.GetHashCode();
+                hash = (hash * 397) ^ KeyLineSpan.GetHashCode();
+                hash = (hash * 397) ^ ValueSpan.GetHashCode();
+                hash = (hash * 397) ^ ValueLineSpan.GetHashCode();
+                return hash;
+            }
         }
     }
 
