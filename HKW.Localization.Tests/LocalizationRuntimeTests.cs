@@ -1438,6 +1438,224 @@ public class LocalizationRuntimeTests
         }
     }
 
+    [TestMethod]
+    public void DefaultTextFormatter_SingleQuoteEscapesDuplicateSelectorsAndCldrBoundaries_ShouldWork()
+    {
+        var formatter = new DefaultTextFormatter();
+        var en = CultureInfo.GetCultureInfo("en-US");
+
+        // 复数分支内单引号转义孤立 '{', '}', '' 与 '#' 以及带空格的标准对齐占位符 "{0 ,-4}"
+        Assert.AreEqual(
+            "prefix { and } and ' and # and 3",
+            formatter.Format("{0, plural, other{prefix '{' and '}' and '' and '#' and #}}", en, [3])
+        );
+        Assert.AreEqual("42  ", formatter.Format("{0, plural, other{{0 ,-4}}}", en, [42]));
+        // 缓存二次命中应返回一致结果
+        Assert.AreEqual(
+            "prefix { and } and ' and # and 7",
+            formatter.Format("{0, plural, other{prefix '{' and '}' and '' and '#' and #}}", en, [7])
+        );
+
+        // 重复复数选择器与 + 对齐符应失败并回退原文
+        const string dupCat = "{0, plural, one{a} one{b} other{c}}";
+        Assert.IsFalse(formatter.TryFormat(dupCat, en, [1], out var fb1, out var err1));
+        Assert.AreEqual(dupCat, fb1);
+        Assert.IsNotNull(err1);
+
+        const string dupNum = "{0, plural, =1{a} =1.0{b} other{c}}";
+        Assert.IsFalse(formatter.TryFormat(dupNum, en, [1], out var fb2, out var err2));
+        Assert.AreEqual(dupNum, fb2);
+        Assert.IsNotNull(err2);
+
+        const string plusAlign = "Val: {0,+10}";
+        Assert.IsFalse(formatter.TryFormat(plusAlign, en, [1], out var fb3, out var err3));
+        Assert.AreEqual(plusAlign, fb3);
+        Assert.IsNotNull(err3);
+
+        // CLDR 完整边界: ar / ru / pl / 负数
+        const string arTemplate = "{0, plural, zero{z} one{o} two{t} few{f} many{m} other{x}}";
+        var ar = CultureInfo.GetCultureInfo("ar-SA");
+        Assert.AreEqual("z", formatter.Format(arTemplate, ar, [0]));
+        Assert.AreEqual("o", formatter.Format(arTemplate, ar, [1]));
+        Assert.AreEqual("t", formatter.Format(arTemplate, ar, [2]));
+        Assert.AreEqual("f", formatter.Format(arTemplate, ar, [3]));
+        Assert.AreEqual("f", formatter.Format(arTemplate, ar, [10]));
+        Assert.AreEqual("m", formatter.Format(arTemplate, ar, [11]));
+        Assert.AreEqual("m", formatter.Format(arTemplate, ar, [99]));
+        Assert.AreEqual("x", formatter.Format(arTemplate, ar, [100]));
+        Assert.AreEqual("f", formatter.Format(arTemplate, ar, [103]));
+        Assert.AreEqual("x", formatter.Format(arTemplate, ar, [1.5]));
+
+        const string ruTemplate = "{0, plural, one{o} few{f} many{m} other{x}}";
+        var ru = CultureInfo.GetCultureInfo("ru-RU");
+        Assert.AreEqual("o", formatter.Format(ruTemplate, ru, [1]));
+        Assert.AreEqual("f", formatter.Format(ruTemplate, ru, [2]));
+        Assert.AreEqual("f", formatter.Format(ruTemplate, ru, [4]));
+        Assert.AreEqual("m", formatter.Format(ruTemplate, ru, [5]));
+        Assert.AreEqual("m", formatter.Format(ruTemplate, ru, [11]));
+        Assert.AreEqual("m", formatter.Format(ruTemplate, ru, [12]));
+        Assert.AreEqual("o", formatter.Format(ruTemplate, ru, [21]));
+        Assert.AreEqual("f", formatter.Format(ruTemplate, ru, [22]));
+        Assert.AreEqual("m", formatter.Format(ruTemplate, ru, [25]));
+        Assert.AreEqual("m", formatter.Format(ruTemplate, ru, [111]));
+
+        const string plTemplate = "{0, plural, one{o} few{f} many{m} other{x}}";
+        var pl = CultureInfo.GetCultureInfo("pl-PL");
+        Assert.AreEqual("o", formatter.Format(plTemplate, pl, [1]));
+        Assert.AreEqual("f", formatter.Format(plTemplate, pl, [2]));
+        Assert.AreEqual("f", formatter.Format(plTemplate, pl, [4]));
+        Assert.AreEqual("m", formatter.Format(plTemplate, pl, [5]));
+        Assert.AreEqual("m", formatter.Format(plTemplate, pl, [12]));
+        Assert.AreEqual("m", formatter.Format(plTemplate, pl, [21]));
+        Assert.AreEqual("f", formatter.Format(plTemplate, pl, [22]));
+        Assert.AreEqual("f", formatter.Format(plTemplate, pl, [-2]));
+    }
+
+    [TestMethod]
+    public void UnregisterProvider_WithDisposeTrue_AndWatcherSelfRecovery_ShouldWork()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocDisposeWatch_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            File.WriteAllText(Path.Combine(tempDir, "en.json"), """{ "Title": "v1" }""");
+
+            var manager = new LocalizationManager();
+            var errors = new List<LocalizationErrorEventArgs>();
+            manager.ErrorOccurred += (_, e) => errors.Add(e);
+
+            var provider = manager.RegisterDirectory(
+                "DisposeWatchScope",
+                tempDir,
+                priority: 100,
+                enableHotReload: true
+            );
+            Assert.IsTrue(provider.IsWatching);
+
+            // 模拟 Watcher 发生内部错误, 应上报错误并自动重建恢复监听
+            provider.HandleWatcherErrorForTest(new IOException("Simulated buffer overflow"));
+            Assert.IsTrue(provider.IsWatching);
+            Assert.IsTrue(
+                errors.Any(e =>
+                    e.Message.Contains("Simulated buffer overflow", StringComparison.Ordinal)
+                )
+            );
+
+            // 使用 dispose: true 注销后应自动释放底层 Watcher
+            Assert.IsTrue(manager.UnregisterProvider(provider, dispose: true));
+            Assert.IsFalse(provider.IsWatching);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, true);
+        }
+    }
+
+    [TestMethod]
+    public void InvalidMetadataFieldTypesAndDefaultRegionFallback_ShouldReportWarningAndResolve()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocMetaWarn_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(tempDir, "fr-CA.json"),
+                """
+                {
+                  "$meta": { "code": "fr-CA", "isRtl": "yes" },
+                  "Hello": "Bonjour CA"
+                }
+                """
+            );
+            File.WriteAllText(
+                Path.Combine(tempDir, "fr-FR.json"),
+                """
+                {
+                  "$meta": { "code": "fr-FR", "nativeName": "Français" },
+                  "Hello": "Bonjour FR"
+                }
+                """
+            );
+
+            var manager = new LocalizationManager();
+            var errors = new List<LocalizationErrorEventArgs>();
+            manager.ErrorOccurred += (_, e) => errors.Add(e);
+
+            using var provider = manager.RegisterDirectory(
+                "MetaWarnScope",
+                tempDir,
+                priority: 100,
+                enableHotReload: false
+            );
+
+            // fr-BE -> fr -> fr-FR 应优先命中 fr-FR 而非按字母序命中的 fr-CA
+            manager.SetCulture("fr-BE");
+            Assert.AreEqual("Bonjour FR", manager.GetScope("MetaWarnScope").Get("Hello", "fb"));
+            Assert.IsTrue(
+                errors.Any(e =>
+                    e.Message.Contains("Invalid '$meta.isRtl'", StringComparison.Ordinal)
+                )
+            );
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, true);
+        }
+    }
+
+    [TestMethod]
+    public async Task ConcurrentSetCultureAndReloadAllScopes_ShouldAlwaysDeliverConsistentScopeArgs()
+    {
+        var manager = new LocalizationManager();
+        var provider = new MemoryLocalizationProvider("ConcurrentCultureScope")
+            .AddLanguage(
+                new LanguageMetadata("en-US", "English"),
+                new Dictionary<string, string> { ["Lang"] = "en-US" }
+            )
+            .AddLanguage(
+                new LanguageMetadata("ar-SA", "العربية", isRightToLeft: true),
+                new Dictionary<string, string> { ["Lang"] = "ar-SA" }
+            );
+        manager.RegisterProvider(provider, notify: false);
+
+        var scope = manager.GetScope("ConcurrentCultureScope");
+        var mismatchCount = 0;
+        scope.CultureChanged += (_, args) =>
+        {
+            // 若快照仍与事件处于同一文化, 内容必须匹配; 任意时刻事件不应携带非预期空文化
+            if (string.IsNullOrEmpty(args.NewCultureCode))
+                Interlocked.Increment(ref mismatchCount);
+        };
+
+        var tasks = new List<Task>();
+        for (var t = 0; t < 4; t++)
+        {
+            var localId = t;
+            tasks.Add(
+                Task.Run(() =>
+                {
+                    for (var i = 0; i < 60; i++)
+                    {
+                        if ((localId + i) % 3 == 0)
+                            manager.ReloadAllScopes();
+                        else
+                            manager.SetCulture((localId + i) % 2 == 0 ? "en-US" : "ar-SA");
+                    }
+                })
+            );
+        }
+
+        await Task.WhenAll(tasks);
+        Assert.AreEqual(0, mismatchCount);
+
+        // 最终稳定后, Scope 快照内容必须与当前文化严格一致
+        var finalCode = manager.CurrentCultureCode;
+        Assert.AreEqual(finalCode, scope.CurrentCultureCode);
+        Assert.AreEqual(finalCode, scope.Get("Lang", "missing"));
+    }
+
     private enum TempRegistryKey
     {
         Sample = 0,

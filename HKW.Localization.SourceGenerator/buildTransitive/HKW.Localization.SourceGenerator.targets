@@ -1,26 +1,22 @@
 <Project>
-  <!-- 自动将主语言或约定目录中的 JSON 语言文件加入 AdditionalFiles 与 EmbeddedResource (同时兼容相对路径, 正反斜杠与绝对路径去重, 跨平台路径规范化) -->
+  <!-- 自动将主语言或约定目录中的 JSON 语言文件加入 AdditionalFiles 与 EmbeddedResource (通过 Exclude 保留用户在 .csproj 中已声明的 Item 元数据) -->
   <PropertyGroup Condition="'$(HkwLocalizationDirectory)' != ''">
-    <_HkwLocalizationTrimmedDirectory>$([System.String]::Copy('$(HkwLocalizationDirectory)').TrimEnd('\', '/'))</_HkwLocalizationTrimmedDirectory>
-    <_HkwLocalizationBackslashDirectory>$([System.String]::Copy('$(_HkwLocalizationTrimmedDirectory)').Replace('/', '\'))</_HkwLocalizationBackslashDirectory>
-    <_HkwLocalizationSlashDirectory>$([System.String]::Copy('$(_HkwLocalizationTrimmedDirectory)').Replace('\', '/'))</_HkwLocalizationSlashDirectory>
-    <_HkwLocalizationAbsoluteDirectory>$([System.IO.Path]::GetFullPath('$([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(_HkwLocalizationTrimmedDirectory)'))'))</_HkwLocalizationAbsoluteDirectory>
+    <_HkwLocalizationSlashDirectory>$([System.String]::Copy('$(HkwLocalizationDirectory)').Replace('\', '/').TrimEnd('/'))</_HkwLocalizationSlashDirectory>
+    <_HkwLocalizationAbsoluteDirectory>$([System.IO.Path]::GetFullPath('$([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(_HkwLocalizationSlashDirectory)'))'))</_HkwLocalizationAbsoluteDirectory>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(HkwLocalizationAutoInclude)' != 'false' and '$(_HkwLocalizationAbsoluteDirectory)' != '' and Exists('$(_HkwLocalizationAbsoluteDirectory)')">
-    <AdditionalFiles Remove="$(_HkwLocalizationSlashDirectory)/*.json" />
-    <AdditionalFiles Remove="$(_HkwLocalizationBackslashDirectory)\*.json" />
-    <AdditionalFiles Remove="$(_HkwLocalizationAbsoluteDirectory)/*.json" />
-    <AdditionalFiles Remove="$(_HkwLocalizationAbsoluteDirectory)\*.json" />
-    <AdditionalFiles Include="$(_HkwLocalizationSlashDirectory)/*.json" />
+    <AdditionalFiles
+      Include="$(_HkwLocalizationSlashDirectory)/*.json"
+      Exclude="@(AdditionalFiles);@(AdditionalFiles->'%(FullPath)');@(AdditionalFiles->'%(RelativeDir)%(Filename)%(Extension)')"
+    />
   </ItemGroup>
 
   <ItemGroup Condition="'$(HkwLocalizationAutoInclude)' != 'false' and '$(HkwLocalizationAutoEmbed)' != 'false' and '$(_HkwLocalizationAbsoluteDirectory)' != '' and Exists('$(_HkwLocalizationAbsoluteDirectory)')">
-    <EmbeddedResource Remove="$(_HkwLocalizationSlashDirectory)/*.json" />
-    <EmbeddedResource Remove="$(_HkwLocalizationBackslashDirectory)\*.json" />
-    <EmbeddedResource Remove="$(_HkwLocalizationAbsoluteDirectory)/*.json" />
-    <EmbeddedResource Remove="$(_HkwLocalizationAbsoluteDirectory)\*.json" />
-    <EmbeddedResource Include="$(_HkwLocalizationSlashDirectory)/*.json" />
+    <EmbeddedResource
+      Include="$(_HkwLocalizationSlashDirectory)/*.json"
+      Exclude="@(EmbeddedResource);@(EmbeddedResource->'%(FullPath)');@(EmbeddedResource->'%(RelativeDir)%(Filename)%(Extension)')"
+    />
   </ItemGroup>
 
   <ItemGroup>

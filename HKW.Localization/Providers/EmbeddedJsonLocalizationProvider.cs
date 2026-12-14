@@ -115,7 +115,21 @@ public sealed class EmbeddedJsonLocalizationProvider
                     using var reader = new StreamReader(stream);
                     var content = reader.ReadToEnd();
                     var fallbackCode = ExtractCultureCodeFromResourceName(resName);
-                    var pack = JsonLanguageParser.Parse(content, fallbackCode, isExternal: false);
+                    var pack = JsonLanguageParser.Parse(
+                        content,
+                        fallbackCode,
+                        isExternal: false,
+                        metadataWarningReporter: msg =>
+                            Volatile
+                                .Read(ref _errorReporter)
+                                ?.Invoke(
+                                    new LocalizationErrorEventArgs(
+                                        Scope,
+                                        resName,
+                                        $"Metadata warning in '{resName}': {msg}"
+                                    )
+                                )
+                    );
                     if (_packs.ContainsKey(pack.Metadata.CultureCode))
                     {
                         Volatile

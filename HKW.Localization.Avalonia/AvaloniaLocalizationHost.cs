@@ -2,8 +2,19 @@ using System.Runtime.CompilerServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Metadata;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+
+[assembly: XmlnsPrefix("https://github.com/Hakoyu/HKW.Localization", "loc")]
+[assembly: XmlnsDefinition(
+    "https://github.com/Hakoyu/HKW.Localization",
+    "HKW.Localization.Avalonia"
+)]
+[assembly: XmlnsDefinition(
+    "https://github.com/Hakoyu/HKW.Localization",
+    "HKW.Localization.Avalonia.Extensions"
+)]
 
 namespace HKW.Localization.Avalonia;
 
@@ -190,6 +201,7 @@ public static class LocalizationBehavior
             }
             state.SubscribedManager = null;
             state.CultureChangedHandler = null;
+            States.Remove(control);
         }
     }
 

@@ -31,6 +31,7 @@ public sealed class FileSystemJsonLocalizationProvider
     private int _activeCallbacks;
     private bool _callbacksIdleDisposed;
     private bool _disposedByCallback;
+    private bool _hotReloadRequested;
     private Action<LocalizationErrorEventArgs>? _errorReporter;
     private bool _disposed;
 
@@ -165,7 +166,21 @@ public sealed class FileSystemJsonLocalizationProvider
             {
                 var content = ReadAllTextWithRetry(file);
                 var fallbackCode = Path.GetFileNameWithoutExtension(file);
-                var pack = JsonLanguageParser.Parse(content, fallbackCode, isExternal: true);
+                var pack = JsonLanguageParser.Parse(
+                    content,
+                    fallbackCode,
+                    isExternal: true,
+                    metadataWarningReporter: msg =>
+                        Volatile
+                            .Read(ref _errorReporter)
+                            ?.Invoke(
+                                new LocalizationErrorEventArgs(
+                                    Scope,
+                                    file,
+                                    $"Metadata warning in '{file}': {msg}"
+                                )
+                            )
+                );
                 if (packs.ContainsKey(pack.Metadata.CultureCode))
                 {
                     Volatile
@@ -235,25 +250,77 @@ public sealed class FileSystemJsonLocalizationProvider
         {
             if (_disposed)
                 return false;
+            _hotReloadRequested = true;
             if (_watcher is not null)
                 return _watcher.EnableRaisingEvents;
             if (Directory.Exists(_directoryPath) is false)
                 return false;
 
-            _watcher = new FileSystemWatcher(_directoryPath, "*.*")
+            return CreateWatcherLocked();
+        }
+    }
+
+    private bool CreateWatcherLocked()
+    {
+        try
+        {
+            var watcher = new FileSystemWatcher(_directoryPath, "*.*")
             {
                 NotifyFilter =
                     NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
                 IncludeSubdirectories = false,
                 EnableRaisingEvents = true,
             };
-            _watcher.Changed += OnWatcherEvent;
-            _watcher.Created += OnWatcherEvent;
-            _watcher.Deleted += OnWatcherEvent;
-            _watcher.Renamed += OnWatcherRenamed;
-            _watcher.Error += OnWatcherError;
+            watcher.Changed += OnWatcherEvent;
+            watcher.Created += OnWatcherEvent;
+            watcher.Deleted += OnWatcherEvent;
+            watcher.Renamed += OnWatcherRenamed;
+            watcher.Error += OnWatcherError;
+            _watcher = watcher;
             return true;
         }
+        catch (Exception ex)
+        {
+            Volatile
+                .Read(ref _errorReporter)
+                ?.Invoke(
+                    new LocalizationErrorEventArgs(
+                        Scope,
+                        _directoryPath,
+                        $"Failed to start FileSystemWatcher for '{_directoryPath}': {ex.Message}",
+                        ex
+                    )
+                );
+            return false;
+        }
+    }
+
+    private void DisposeWatcherLocked()
+    {
+        var oldWatcher = _watcher;
+        _watcher = null;
+        if (oldWatcher is null)
+            return;
+
+        try
+        {
+            oldWatcher.EnableRaisingEvents = false;
+            oldWatcher.Changed -= OnWatcherEvent;
+            oldWatcher.Created -= OnWatcherEvent;
+            oldWatcher.Deleted -= OnWatcherEvent;
+            oldWatcher.Renamed -= OnWatcherRenamed;
+            oldWatcher.Error -= OnWatcherError;
+            oldWatcher.Dispose();
+        }
+        catch
+        {
+            // 忽略已损坏 Watcher 清理期间的异常
+        }
+    }
+
+    internal void HandleWatcherErrorForTest(Exception? exception)
+    {
+        HandleWatcherError(exception);
     }
 
     private static bool IsJsonFileName(string? name) =>
@@ -274,7 +341,11 @@ public sealed class FileSystemJsonLocalizationProvider
 
     private void OnWatcherError(object sender, ErrorEventArgs e)
     {
-        var ex = e.GetException();
+        HandleWatcherError(e.GetException());
+    }
+
+    private void HandleWatcherError(Exception? ex)
+    {
         Volatile
             .Read(ref _errorReporter)
             ?.Invoke(
@@ -285,6 +356,18 @@ public sealed class FileSystemJsonLocalizationProvider
                     ex
                 )
             );
+
+        // 销毁已失效的旧 Watcher 并在目录仍存在时立即尝试自恢复
+        lock (_watcherLock)
+        {
+            if (_disposed is false)
+            {
+                DisposeWatcherLocked();
+                if (_hotReloadRequested && Directory.Exists(_directoryPath))
+                    CreateWatcherLocked();
+            }
+        }
+
         ScheduleTrailingReload();
     }
 
@@ -375,6 +458,20 @@ public sealed class FileSystemJsonLocalizationProvider
         {
             if (Volatile.Read(ref _disposed))
                 return;
+
+            // 若先前 Watcher 因目录删除重建等原因失效, 在回调时尝试重新恢复监听
+            lock (_watcherLock)
+            {
+                if (
+                    _disposed is false
+                    && _hotReloadRequested
+                    && _watcher is null
+                    && Directory.Exists(_directoryPath)
+                )
+                {
+                    CreateWatcherLocked();
+                }
+            }
 
             InvalidateCache();
             if (Volatile.Read(ref _disposed))

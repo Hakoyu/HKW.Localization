@@ -14,3 +14,4 @@ HKWLOC006 | HKW.Localization | Warning | Primary localization file not found
 HKWLOC007 | HKW.Localization | Error | Invalid LocalizationClass declaration
 HKWLOC008 | HKW.Localization | Error | Invalid localization placeholder or template
 HKWLOC009 | HKW.Localization | Warning | Ambiguous primary localization file match
+HKWLOC010 | HKW.Localization | Warning | Sparse localization placeholder indexes

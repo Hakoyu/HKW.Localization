@@ -1,6 +1,8 @@
 using System.Collections.Immutable;
 using System.ComponentModel;
+using System.Diagnostics;
 using HKW.Localization.SourceGenerator;
+using HKW.SourceGeneratorUtils;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
@@ -73,7 +75,9 @@ public class LocalizationSourceGeneratorTests
             )
         );
         Assert.IsTrue(generatedText.Contains("/// 确定"));
-        Assert.IsTrue(generatedText.Contains("LocalizationKeyRegistry.RegisterEnum<DemoLangKey>"));
+        Assert.IsTrue(
+            generatedText.Contains("LocalizationKeyRegistry.RegisterEnum<global::Demo.DemoLangKey>")
+        );
     }
 
     [TestMethod]
@@ -274,7 +278,7 @@ public class LocalizationSourceGeneratorTests
         Assert.IsEmpty(result.Diagnostics);
         Assert.HasCount(1, result.GeneratedTrees);
         var generated = result.GeneratedTrees[0].GetText().ToString();
-        Assert.IsTrue(generated.Contains("namespace MyApp.I18n;"));
+        Assert.IsTrue(generated.Contains("namespace MyApp.I18n"));
         Assert.IsTrue(generated.Contains("public enum AppTextKey"));
         Assert.IsTrue(generated.Contains("public partial class AppText"));
         Assert.IsTrue(generated.Contains("public const string ScopeName = \"AppScope\";"));
@@ -291,42 +295,17 @@ public class LocalizationSourceGeneratorTests
             """;
         const string json = """{ "Common": { "Save": "保存" } }""";
 
-        var compilation1 = CreateCompilation(sourceCode);
-        var generator = new LocalizationSourceGenerator().AsSourceGenerator();
-        GeneratorDriver driver = CSharpGeneratorDriver.Create(
-            generators: [generator],
+        var secondRun = TestHelper.VerifyIncrementalCaching<LocalizationSourceGenerator>(
+            sources: [sourceCode],
+            trackedStepNames: ["LocalizationCodeGen", "LocalizationDiagnostics"],
+            additionalReferences: GetLocalizationReferences(),
+            checkObjectGraphForRoslynTypes: true,
+            verifySameTreeEdit: true,
             additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", json)],
-            driverOptions: new GeneratorDriverOptions(
-                IncrementalGeneratorOutputKind.None,
-                trackIncrementalGeneratorSteps: true
-            )
+            requireCachedOutputs: true
         );
 
-        driver = driver.RunGenerators(compilation1);
-        var firstRun = driver.GetRunResult().Results[0];
-        Assert.HasCount(1, firstRun.GeneratedSources);
-
-        // 追加与本地化完全无关的新语法树, 二次运行所有源输出步骤应命中增量缓存 (Cached)
-        var compilation2 = compilation1.AddSyntaxTrees(
-            CSharpSyntaxTree.ParseText(
-                "namespace Demo { public class Unrelated { public int X => 1; } }"
-            )
-        );
-        driver = driver.RunGenerators(compilation2);
-        var secondRun = driver.GetRunResult().Results[0];
-
-        Assert.IsTrue(secondRun.TrackedOutputSteps.Count > 0);
-        foreach (var step in secondRun.TrackedOutputSteps.Values.SelectMany(x => x))
-        {
-            foreach (var output in step.Outputs)
-            {
-                Assert.AreEqual(
-                    IncrementalStepRunReason.Cached,
-                    output.Reason,
-                    "Expected incremental generator output to be cached on unrelated edit."
-                );
-            }
-        }
+        Assert.HasCount(1, secondRun.GeneratedTrees);
     }
 
     [TestMethod]
@@ -370,7 +349,7 @@ public class LocalizationSourceGeneratorTests
         Assert.IsTrue(generated.Contains("\\u2028"));
         Assert.IsTrue(generated.Contains("\\u2029"));
         Assert.IsTrue(generated.Contains("global::HKW.Localization.LocalizationManager"));
-        Assert.IsTrue(generated.Contains("public string GetText(SafeLangKey key)"));
+        Assert.IsTrue(generated.Contains("public string GetText(global::Demo.SafeLangKey key)"));
     }
 
     [TestMethod]
@@ -812,39 +791,259 @@ public class LocalizationSourceGeneratorTests
         Assert.IsFalse(generated.Contains("NestedEscapedBroken"));
     }
 
+    [TestMethod]
+    public void Generator_KeyMatchingKeyEnumName_PlusAlignment_DuplicatePluralAndSparsePlaceholders_ShouldReportDiagnostics()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json", KeyEnumName = "MyCustomKey")]
+            public partial class CustomEnumLang;
+            """;
+        const string json = """
+            {
+              "MyCustomKey": "collides with key enum name",
+              "PlusAlign": "Value: {0,+10}",
+              "DupPluralCat": "{0, plural, one{a} one{b} other{c}}",
+              "DupPluralNum": "{0, plural, =1{a} =1.0{b} other{c}}",
+              "Sparse": "Only index {2}",
+              "SingleQuotePlural": "{0, plural, other{prefix '{' and '}' and '' and '#' and #}}",
+              "Safe": "OK"
+            }
+            """;
+
+        var run = TestHelper.RunGenerator<LocalizationSourceGenerator>(
+            sources: [sourceCode],
+            additionalReferences: GetLocalizationReferences(),
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+        );
+
+        Assert.AreEqual(1, run.Diagnostics.Count(d => d.Id == "HKWLOC002"));
+        Assert.AreEqual(3, run.Diagnostics.Count(d => d.Id == "HKWLOC008"));
+        Assert.AreEqual(1, run.Diagnostics.Count(d => d.Id == "HKWLOC010"));
+
+        var compileErrors = run
+            .OutputCompilation.GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.IsEmpty(
+            compileErrors,
+            string.Join(Environment.NewLine, compileErrors.Select(e => e.ToString()))
+        );
+
+        var generated = run.RunResult.GeneratedTrees[0].GetText().ToString();
+        Assert.IsTrue(generated.Contains("Format_SingleQuotePlural(object? arg0)"));
+        Assert.IsTrue(
+            generated.Contains("Format_Sparse(object? arg0, object? arg1, object? arg2)")
+        );
+    }
+
+    [TestMethod]
+    public void Generator_CSharp73LanguageVersion_GlobalNamespace_InternalClass_AndLeadingDotSlash_ShouldCompileCleanly()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            [LocalizationClass(SourceFile = "./Lang/en.json", Scope = "GlobalCs73")]
+            internal partial class GlobalCs73Lang { }
+            """;
+        const string json = """
+            {
+              "Common": {
+                "Save": "Save",
+                "Count": "{0, plural, one{1 item} other{# items}}"
+              }
+            }
+            """;
+
+        var cs73Options = new CSharpParseOptions(LanguageVersion.CSharp7_3);
+        var run = TestHelper.RunGenerator<LocalizationSourceGenerator>(
+            sources: [sourceCode],
+            additionalReferences: GetLocalizationReferences(),
+            parseOptions: cs73Options,
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+        );
+
+        Assert.IsEmpty(run.Diagnostics);
+        Assert.HasCount(1, run.RunResult.GeneratedTrees);
+        var generated = run.RunResult.GeneratedTrees[0].GetText().ToString();
+        Assert.IsFalse(generated.Contains("#nullable enable"));
+        Assert.IsFalse(generated.Contains("object?"));
+        Assert.IsTrue(generated.Contains("internal enum GlobalCs73LangKey"));
+        Assert.IsTrue(generated.Contains("internal partial class GlobalCs73Lang"));
+        Assert.IsTrue(generated.Contains("global::GlobalCs73LangKey"));
+
+        var compileErrors = run
+            .OutputCompilation.GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.IsEmpty(
+            compileErrors,
+            string.Join(Environment.NewLine, compileErrors.Select(e => e.ToString()))
+        );
+    }
+
+    [TestMethod]
+    public void Generator_LeadingSlashInSourceFile_ShouldMatchPrimaryFile()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "/Lang/en.json")]
+            public partial class SlashPathLang;
+            """;
+        var result = RunGenerator(
+            sourceCode,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", """{ "Ok": "OK" }""")]
+        );
+        Assert.IsEmpty(result.Diagnostics);
+        Assert.HasCount(1, result.GeneratedTrees);
+
+        // 极端输入 "./" 或 "/" 规范化后为空, 不应误匹配任何 JSON 文件, 应报告 HKWLOC006
+        const string degeneratePathSource = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "./")]
+            public partial class DegeneratePathLang;
+            """;
+        var degenerateResult = RunGenerator(
+            degeneratePathSource,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", """{ "Ok": "OK" }""")]
+        );
+        Assert.IsTrue(degenerateResult.Diagnostics.Any(d => d.Id == "HKWLOC006"));
+        Assert.IsEmpty(degenerateResult.GeneratedTrees);
+    }
+
+    [TestMethod]
+    public void MsBuildTargets_HkwLocalizationDirectoryAndCustomMetadata_ShouldPreserveMetadataAndBuild()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocMsBuild_{Guid.NewGuid():N}");
+        var langDir = Path.Combine(tempDir, "Lang");
+        Directory.CreateDirectory(langDir);
+
+        try
+        {
+            var coreDll = typeof(LocalizationManager).Assembly.Location;
+            var genDll = typeof(LocalizationSourceGenerator).Assembly.Location;
+            var targetsFile = Path.Combine(
+                FindRepoRoot(),
+                "HKW.Localization.SourceGenerator",
+                "buildTransitive",
+                "HKW.Localization.SourceGenerator.targets"
+            );
+
+            File.WriteAllText(Path.Combine(langDir, "en.json"), """{ "Hello": "Hello {0}" }""");
+            File.WriteAllText(Path.Combine(langDir, "zh-Hans.json"), """{ "Hello": "你好 {0}" }""");
+            File.WriteAllText(
+                Path.Combine(tempDir, "Verify.cs"),
+                """
+                namespace MsBuildVerify;
+                public static class Probe
+                {
+                    public static string Read() => MyLang.Instance.Format_Hello("World");
+                }
+                """
+            );
+
+            var targetFramework =
+#if NET10_0_OR_GREATER
+                "net10.0";
+#else
+                "net8.0";
+#endif
+            var csprojPath = Path.Combine(tempDir, "MsBuildVerify.csproj");
+            File.WriteAllText(
+                csprojPath,
+                $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>{targetFramework}</TargetFramework>
+                    <Nullable>enable</Nullable>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                    <HkwLocalizationDirectory>Lang</HkwLocalizationDirectory>
+                    <HkwLocalizationAutoEmbed>false</HkwLocalizationAutoEmbed>
+                    <HkwLocalizationPrimaryFile>en.json</HkwLocalizationPrimaryFile>
+                    <HkwLocalizationNamespace>MsBuildVerify</HkwLocalizationNamespace>
+                    <HkwLocalizationClassName>MyLang</HkwLocalizationClassName>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <AdditionalFiles Include="Lang\en.json" CustomTag="KeepMe" />
+                  </ItemGroup>
+                  <ItemGroup>
+                    <Reference Include="HKW.Localization">
+                      <HintPath>{coreDll}</HintPath>
+                    </Reference>
+                    <Analyzer Include="{genDll}" />
+                  </ItemGroup>
+                  <Import Project="{targetsFile}" />
+                  <Target Name="CheckTargetsMetadata" AfterTargets="Build">
+                    <Error Condition="'%(AdditionalFiles.Filename)' == 'en' and '%(AdditionalFiles.CustomTag)' != 'KeepMe'" Text="Custom metadata on AdditionalFiles was lost!" />
+                    <Error Condition="'@(EmbeddedResource)' != ''" Text="HkwLocalizationAutoEmbed=false should not embed json files!" />
+                  </Target>
+                </Project>
+                """
+            );
+
+            var (buildExit, buildOutput) = RunDotnetCommand(
+                $"build \"{csprojPath}\" -c Release -nologo -m:1 --disable-build-servers"
+            );
+            Assert.AreEqual(0, buildExit, $"Build failed:\n{buildOutput}");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static (int ExitCode, string Output) RunDotnetCommand(string arguments)
+    {
+        using var process = Process.Start(
+            new ProcessStartInfo
+            {
+                FileName = "dotnet",
+                Arguments = arguments,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            }
+        )!;
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        Assert.IsTrue(
+            process.WaitForExit(30_000),
+            $"dotnet {arguments} timed out after 30 seconds."
+        );
+        Task.WaitAll(stdoutTask, stderrTask);
+        return (process.ExitCode, $"{stdoutTask.Result}\n{stderrTask.Result}");
+    }
+
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "HKW.Localization.sln")))
+                return dir.FullName;
+            dir = dir.Parent;
+        }
+
+        throw new DirectoryNotFoundException("Could not locate HKW.Localization.sln.");
+    }
+
+    private static MetadataReference[] GetLocalizationReferences() =>
+        [
+            MetadataReference.CreateFromFile(typeof(LocalizationClassAttribute).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(INotifyPropertyChanged).Assembly.Location),
+        ];
+
     private static CSharpCompilation CreateCompilation(string sourceCode)
     {
         var syntaxTree = CSharpSyntaxTree.ParseText(sourceCode, path: @"C:\fake\Demo.cs");
-        var trustedAssemblies = (string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")
-            ?? string.Empty;
-        var refs = trustedAssemblies
-            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))
-            .ToList();
-
-        var coreLocation = typeof(LocalizationClassAttribute).Assembly.Location;
-        if (
-            refs.Any(r =>
-                string.Equals(r.Display, coreLocation, StringComparison.OrdinalIgnoreCase)
-            )
-            is false
-        )
-            refs.Add(MetadataReference.CreateFromFile(coreLocation));
-
-        var notifyLocation = typeof(INotifyPropertyChanged).Assembly.Location;
-        if (
-            refs.Any(r =>
-                string.Equals(r.Display, notifyLocation, StringComparison.OrdinalIgnoreCase)
-            )
-            is false
-        )
-            refs.Add(MetadataReference.CreateFromFile(notifyLocation));
-
-        return CSharpCompilation.Create(
-            assemblyName: "GeneratorTestAssembly",
+        return TestHelper.CreateCompilation(
             syntaxTrees: [syntaxTree],
-            references: refs,
-            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
+            assemblyName: "GeneratorTestAssembly",
+            additionalReferences: GetLocalizationReferences()
         );
     }
 
@@ -855,14 +1054,12 @@ public class LocalizationSourceGeneratorTests
     )
     {
         var compilation = CreateCompilation(sourceCode);
-        var generator = new LocalizationSourceGenerator();
-        GeneratorDriver driver = CSharpGeneratorDriver.Create(
-            generators: [generator.AsSourceGenerator()],
-            additionalTexts: ImmutableArray.CreateRange(additionalTexts),
+        var run = TestHelper.RunGeneratorFromCompilation<LocalizationSourceGenerator>(
+            compilation,
+            additionalTexts: additionalTexts,
             optionsProvider: optionsProvider
         );
-        driver = driver.RunGenerators(compilation);
-        return driver.GetRunResult();
+        return run.RunResult;
     }
 
     private sealed class InMemoryAdditionalText(string path, string content) : AdditionalText

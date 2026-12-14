@@ -25,7 +25,8 @@ internal static class JsonLanguageParser
     public static ParsedLanguagePack Parse(
         string jsonContent,
         string fallbackCultureCode,
-        bool isExternal
+        bool isExternal,
+        Action<string>? metadataWarningReporter = null
     )
     {
         if (jsonContent is null)
@@ -64,42 +65,76 @@ internal static class JsonLanguageParser
                 ValidateMetadataDuplicateKeys(prop.Value);
                 if (prop.Value.ValueKind == JsonValueKind.Object)
                 {
-                    if (
-                        prop.Value.TryGetProperty("code", out var cp)
-                        && cp.ValueKind == JsonValueKind.String
-                        && string.IsNullOrWhiteSpace(cp.GetString()) is false
-                    )
-                        code = cp.GetString()!.Trim();
+                    if (prop.Value.TryGetProperty("code", out var cp))
+                    {
+                        if (cp.ValueKind != JsonValueKind.String)
+                            metadataWarningReporter?.Invoke(
+                                $"Invalid '$meta.code' value type '{cp.ValueKind}'; expected String."
+                            );
+                        else if (string.IsNullOrWhiteSpace(cp.GetString()) is false)
+                            code = cp.GetString()!.Trim();
+                    }
 
-                    if (
-                        prop.Value.TryGetProperty("nativeName", out var np)
-                        && np.ValueKind == JsonValueKind.String
-                        && string.IsNullOrWhiteSpace(np.GetString()) is false
-                    )
-                        nativeName = np.GetString()!.Trim();
+                    if (prop.Value.TryGetProperty("nativeName", out var np))
+                    {
+                        if (np.ValueKind != JsonValueKind.String)
+                            metadataWarningReporter?.Invoke(
+                                $"Invalid '$meta.nativeName' value type '{np.ValueKind}'; expected String."
+                            );
+                        else if (string.IsNullOrWhiteSpace(np.GetString()) is false)
+                            nativeName = np.GetString()!.Trim();
+                    }
 
-                    if (
-                        prop.Value.TryGetProperty("englishName", out var ep)
-                        && ep.ValueKind == JsonValueKind.String
-                        && string.IsNullOrWhiteSpace(ep.GetString()) is false
-                    )
-                        englishName = ep.GetString()!.Trim();
+                    if (prop.Value.TryGetProperty("englishName", out var ep))
+                    {
+                        if (
+                            ep.ValueKind != JsonValueKind.String
+                            && ep.ValueKind != JsonValueKind.Null
+                        )
+                            metadataWarningReporter?.Invoke(
+                                $"Invalid '$meta.englishName' value type '{ep.ValueKind}'; expected String."
+                            );
+                        else if (
+                            ep.ValueKind == JsonValueKind.String
+                            && string.IsNullOrWhiteSpace(ep.GetString()) is false
+                        )
+                            englishName = ep.GetString()!.Trim();
+                    }
 
-                    if (
-                        prop.Value.TryGetProperty("isRtl", out var rp)
-                        && (
+                    if (prop.Value.TryGetProperty("isRtl", out var rp))
+                    {
+                        if (
                             rp.ValueKind == JsonValueKind.True
                             || rp.ValueKind == JsonValueKind.False
                         )
-                    )
-                        isRtl = rp.GetBoolean();
+                            isRtl = rp.GetBoolean();
+                        else
+                            metadataWarningReporter?.Invoke(
+                                $"Invalid '$meta.isRtl' value type '{rp.ValueKind}'; expected Boolean."
+                            );
+                    }
 
-                    if (
-                        prop.Value.TryGetProperty("parent", out var pp)
-                        && pp.ValueKind == JsonValueKind.String
-                        && string.IsNullOrWhiteSpace(pp.GetString()) is false
-                    )
-                        parentCulture = pp.GetString()!.Trim();
+                    if (prop.Value.TryGetProperty("parent", out var pp))
+                    {
+                        if (
+                            pp.ValueKind != JsonValueKind.String
+                            && pp.ValueKind != JsonValueKind.Null
+                        )
+                            metadataWarningReporter?.Invoke(
+                                $"Invalid '$meta.parent' value type '{pp.ValueKind}'; expected String."
+                            );
+                        else if (
+                            pp.ValueKind == JsonValueKind.String
+                            && string.IsNullOrWhiteSpace(pp.GetString()) is false
+                        )
+                            parentCulture = pp.GetString()!.Trim();
+                    }
+                }
+                else
+                {
+                    metadataWarningReporter?.Invoke(
+                        $"Invalid '$meta' value type '{prop.Value.ValueKind}'; expected Object."
+                    );
                 }
                 continue;
             }

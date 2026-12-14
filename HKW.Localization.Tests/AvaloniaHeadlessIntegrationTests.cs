@@ -516,6 +516,167 @@ public sealed class AvaloniaHeadlessIntegrationTests
         Dispatcher.UIThread.Invoke(() => window!.Close());
     }
 
+    [TestMethod]
+    public void UnifiedXmlnsDefinition_ManagerSwitch_AndBindingNotification_ShouldWorkEndToEnd()
+    {
+        var previousCulture = LocalizationManager.Default.CurrentCultureCode;
+        var managerA = new LocalizationManager();
+        managerA.RegisterProvider(
+            new Providers.MemoryLocalizationProvider("SwitchScope")
+                .AddLanguage(
+                    new LanguageMetadata("en-US", "English", isRightToLeft: false),
+                    new Dictionary<string, string> { ["Fmt"] = "V={0}" }
+                )
+                .AddLanguage(
+                    new LanguageMetadata("ar-SA", "العربية", isRightToLeft: true),
+                    new Dictionary<string, string> { ["Fmt"] = "A={0}" }
+                )
+        );
+        AvaloniaLocalizationHost.Initialize(managerA);
+        managerA.SetCulture("en-US", forceReload: true);
+
+        var managerB = new LocalizationManager();
+        managerB.RegisterProvider(
+            new Providers.MemoryLocalizationProvider("SwitchScope")
+                .AddLanguage(
+                    new LanguageMetadata("en-US", "English", isRightToLeft: false),
+                    new Dictionary<string, string> { ["Fmt"] = "B={0}" }
+                )
+                .AddLanguage(
+                    new LanguageMetadata("ar-SA", "العربية", isRightToLeft: true),
+                    new Dictionary<string, string> { ["Fmt"] = "B-AR={0}" }
+                )
+        );
+        AvaloniaLocalizationHost.Initialize(managerB);
+        managerB.SetCulture("ar-SA", forceReload: true);
+
+        var defaultProvider = new Providers.MemoryLocalizationProvider("UnifiedXmlnsScope")
+            .AddLanguage(
+                new LanguageMetadata("en-US", "English", isRightToLeft: false),
+                new Dictionary<string, string> { ["Title"] = "Unified Title" }
+            )
+            .AddLanguage(
+                new LanguageMetadata("ar-SA", "العربية", isRightToLeft: true),
+                new Dictionary<string, string> { ["Title"] = "عنوان موحد" }
+            );
+        LocalizationManager.Default.RegisterProvider(defaultProvider);
+        AvaloniaLocalizationHost.Initialize(LocalizationManager.Default);
+        LocalizationManager.Default.SetCulture("en-US", forceReload: true);
+
+        try
+        {
+            // 1. 仅使用单个统一 XmlnsDefinition 命名空间即可同时解析 TrExtension 与 LocalizationBehavior
+            const string xaml = """
+                <StackPanel xmlns="https://github.com/avaloniaui"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                            xmlns:loc="https://github.com/Hakoyu/HKW.Localization"
+                            loc:LocalizationBehavior.AutoFlowDirection="True">
+                  <TextBlock x:Name="UnifiedText" Text="{loc:Tr Title, Scope=UnifiedXmlnsScope}" />
+                </StackPanel>
+                """;
+
+            Window? window = null;
+            StackPanel? panel = null;
+            TextBlock? unifiedText = null;
+            TextBlock? notificationText = null;
+            var notifVm = new BindingNotificationViewModel();
+
+            Dispatcher.UIThread.Invoke(() =>
+            {
+                panel = AvaloniaRuntimeXamlLoader.Parse<StackPanel>(xaml);
+                unifiedText = panel.FindControl<TextBlock>("UnifiedText");
+
+                // 2. BindingNotification (含值与纯错误) 端到端验证
+                var notifExt = new TrExtension("Fmt")
+                {
+                    Scope = "SwitchScope",
+                    Manager = managerA,
+                    Arg0 = new Binding(nameof(BindingNotificationViewModel.Value))
+                    {
+                        Source = notifVm,
+                    },
+                };
+                notificationText = new TextBlock();
+                notificationText.Bind(
+                    TextBlock.TextProperty,
+                    (BindingBase)notifExt.ProvideValue(null!)
+                );
+                panel.Children.Add(notificationText);
+
+                window = new Window { Content = panel };
+                window.Show();
+            });
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.AreEqual("Unified Title", unifiedText!.Text);
+            Assert.AreEqual(FlowDirection.LeftToRight, panel!.FlowDirection);
+            Assert.AreEqual("V=42", notificationText!.Text);
+
+            // 含值 BindingNotification 应解包值; 纯错误 BindingNotification 应清洗为 null
+            Dispatcher.UIThread.Invoke(() =>
+            {
+                notifVm.Value = new BindingNotification(
+                    new InvalidOperationException("soft error"),
+                    BindingErrorType.DataValidationError,
+                    fallbackValue: "99"
+                );
+            });
+            Dispatcher.UIThread.RunJobs();
+            Assert.AreEqual("V=99", notificationText.Text);
+
+            Dispatcher.UIThread.Invoke(() =>
+            {
+                notifVm.Value = new BindingNotification(
+                    new InvalidOperationException("hard error"),
+                    BindingErrorType.Error
+                );
+            });
+            Dispatcher.UIThread.RunJobs();
+            Assert.AreEqual("V=", notificationText.Text);
+
+            // 3. 动态切换 LocalizationBehavior.ManagerProperty 后应自动退订旧 Manager 并响应新 Manager
+            Dispatcher.UIThread.Invoke(() => LocalizationBehavior.SetManager(panel!, managerA));
+            Dispatcher.UIThread.RunJobs();
+            Assert.AreEqual(FlowDirection.LeftToRight, panel.FlowDirection);
+
+            Dispatcher.UIThread.Invoke(() => LocalizationBehavior.SetManager(panel!, managerB));
+            Dispatcher.UIThread.RunJobs();
+            Assert.AreEqual(FlowDirection.RightToLeft, panel.FlowDirection);
+
+            // 切换旧 managerA 不应再影响 panel
+            managerA.SetCulture("ar-SA");
+            managerB.SetCulture("en-US");
+            Dispatcher.UIThread.RunJobs();
+            Assert.AreEqual(FlowDirection.LeftToRight, panel.FlowDirection);
+
+            Dispatcher.UIThread.Invoke(() => window!.Close());
+        }
+        finally
+        {
+            LocalizationManager.Default.UnregisterProvider(defaultProvider);
+            LocalizationManager.Default.SetCulture(previousCulture, forceReload: true);
+        }
+    }
+
+    private sealed class BindingNotificationViewModel : INotifyPropertyChanged
+    {
+        private object? _value = 42;
+
+        public object? Value
+        {
+            get => _value;
+            set
+            {
+                if (Equals(_value, value))
+                    return;
+                _value = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Value)));
+            }
+        }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+    }
+
     private sealed class CountingTypedTrExtension(ILocalizationScope scope, TestLangKey key)
         : TypedTrExtension<TestLangKey>(key)
     {

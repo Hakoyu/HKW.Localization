@@ -4,9 +4,9 @@
 
 ## 包组成
 
-- **`HKW.Localization`**：零 UI 依赖的核心运行时（`net10.0;net8.0;netstandard2.0`，多模块作用域 `ILocalizationScope`、分层数据源 `ILocalizationProvider`、多级语言回退链、线程安全无锁快照、可插拔 `ITextFormatter`、`IObservable<string>` 响应式订阅、零反射 `LocalizationKeyRegistry` 及错误/缺键诊断事件）。
-- **`HKW.Localization.SourceGenerator`**：Roslyn 增量源生成器（零外部依赖 JSON 解析），支持 `[LocalizationClass]` 与 MSBuild 约定双轨接入，自动生成带默认原文 XML 摘要的强类型枚举与代理类（支持全局单例 `Instance` 及可释放自定义作用域工厂 `Create(...)`）、精确参数个数的 `Format_*` 方法、零反射枚举自动注册，以及编译期附属语言缺键/占位符/孤儿键体检（`HKWLOC001~009`）。
-- **`HKW.Localization.Avalonia`**：Avalonia 12+ 适配层（`net10.0;net8.0`），提供零反射热切换标记扩展 `{loc:Tr ...}`（同时支持字符串键与已注册强类型枚举键，支持 `Arg0..Arg3` 最多 4 个动态 `Binding` 或静态常量参数并保留缺失槽位索引）与 `TypedTrExtension<TKeyEnum>` 基类、UI 线程调度与遵循视觉树生命周期的自动 RTL `FlowDirection`。
+- **`HKW.Localization`**：零 UI 依赖的核心运行时（`net10.0;net8.0;netstandard2.0`，支持 AOT/裁剪，多模块作用域 `ILocalizationScope`、分层数据源 `ILocalizationProvider`、多级语言回退链、线程安全无锁快照、可插拔 `ITextFormatter`、`IObservable<string>` 响应式订阅、零反射 `LocalizationKeyRegistry` 及错误/缺键诊断事件）。
+- **`HKW.Localization.SourceGenerator`**：Roslyn 增量源生成器（最低兼容 `Microsoft.CodeAnalysis.CSharp 4.8.0`，零第三方运行时 DLL 依赖，生成代码兼容 C# 7.3+ 及现代可空注解），支持 `[LocalizationClass]` 与 MSBuild 约定双轨接入，自动生成带默认原文 XML 摘要的强类型枚举与代理类（支持全局单例 `Instance` 及可释放自定义作用域工厂 `Create(...)`）、精确参数个数的 `Format_*` 方法、零反射枚举自动注册，以及编译期附属语言缺键/占位符/孤儿键/稀疏索引体检（`HKWLOC001~010`）。
+- **`HKW.Localization.Avalonia`**：Avalonia 12+ 适配层（`net10.0;net8.0`，支持 AOT/裁剪），提供统一 XAML 命名空间 `xmlns:loc="https://github.com/Hakoyu/HKW.Localization"`、零反射热切换标记扩展 `{loc:Tr ...}`（同时支持字符串键与已注册强类型枚举键，支持 `Arg0..Arg3` 最多 4 个动态 `Binding` 或静态常量参数并保留缺失槽位索引）与 `TypedTrExtension<TKeyEnum>` 基类、UI 线程调度与遵循视觉树生命周期的自动 RTL `FlowDirection`。
 
 ## 快速上手
 
@@ -85,6 +85,8 @@ using var scopedLang = AppLang.Create(customManager);
 
 ### 5. 在 AXAML 中零反射热切换绑定
 
+通过统一 XAML 命名空间 `xmlns:loc="https://github.com/Hakoyu/HKW.Localization"` 即可同时使用 `Tr`、`TypedTrExtension` 与 `LocalizationBehavior`：
+
 ```xml
 <!-- 通用 TrExtension: 直接传已注册的强类型枚举 (自动推断 Scope 与主语言原文回退) -->
 <Button Content="{loc:Tr {x:Static lang:AppLangKey.Common_Save}}" />
@@ -98,12 +100,17 @@ using var scopedLang = AppLang.Create(customManager);
 <TextBlock Text="{Binding Source={x:Static lang:AppLang.Instance}, Path=Common_Save}" />
 
 <!-- 自动 RTL FlowDirection (自动随视觉树附着/脱离订阅与退订, 热重载修改 $meta.isRtl 时亦自动同步) -->
-<Window loc:LocalizationBehavior.AutoFlowDirection="True" />
+<Window xmlns:loc="https://github.com/Hakoyu/HKW.Localization"
+        loc:LocalizationBehavior.AutoFlowDirection="True" />
 ```
 
-`RegisterProvider(provider)` 与 `ILocalizationScope.Reload()` 默认在刷新快照后广播作用域变更通知（若当前语言的 `LanguageMetadata` 发生变化，还会同步广播 `LocalizationManager.CultureChanged`）。如需仅预加载但暂不广播，可调用 `RegisterProvider(provider, notify: false)` 或 `scope.Reload(notify: false)`，之后再调用 `scope.Reload()` 或 `ReloadAllScopes()`。`ILocalizationScope` 同时支持索引器 `scope["Common.Save"]` 与 `GetAllKeys()` 快照键枚举，`MemoryLocalizationProvider` 支持 `RemoveLanguage(...)` 与 `Clear()`。
+`RegisterProvider(provider)` 与 `ILocalizationScope.Reload()` 默认在刷新快照后广播作用域变更通知（若当前语言的 `LanguageMetadata` 发生变化，还会同步广播 `LocalizationManager.CultureChanged`）。如需仅预加载但暂不广播，可调用 `RegisterProvider(provider, notify: false)` 或 `scope.Reload(notify: false)`，之后再调用 `scope.Reload()` 或 `ReloadAllScopes()`。注销可释放数据源（如 `FileSystemJsonLocalizationProvider`）时可调用 `UnregisterProvider(provider, dispose: true)` 自动释放底层监听句柄。`ILocalizationScope` 同时支持索引器 `scope["Common.Save"]` 与 `GetAllKeys()` 快照键枚举，`MemoryLocalizationProvider` 支持 `RemoveLanguage(...)` 与 `Clear()`。
 
-默认 `DefaultTextFormatter` 支持标准索引格式与轻量 CLDR 复数子集（内置 `zh/ja/ko/vi/th`、`fr/pt`、`ru/uk`、`pl`、`ar` 及默认西欧整数复数规则；其中东亚语言为兼容常见简化模板在精确整数 `1` 时亦允许命中 `one`），并支持复数文本中的 `#`、`\#` 与 `'#'` 字面转义。编译期与运行期均强制校验复数分支选择器（仅允许 `zero`/`one`/`two`/`few`/`many`/`other` 或 `=<数字>`）以及必选 `other` 分支。
+区域回退链内置中文繁简互退策略（如 `zh-TW` / `zh-Hant` 依次回退 `zh-Hant -> zh-TW -> zh-Hans -> zh -> DefaultFallbackCulture`）以及常见语言默认区域映射（`en -> en-US`、`ja -> ja-JP`、`ko -> ko-KR`、`fr -> fr-FR`、`de -> de-DE`、`es -> es-ES`、`pt -> pt-BR`、`ru -> ru-RU`、`ar -> ar-SA`）；如需自定义父级回退链，可在语言文件 `$meta.parent` 中显式覆盖。
+
+默认 `DefaultTextFormatter` 与源生成器共享同一套模板解析器（带内置有界 AST 缓存），支持标准索引格式（对齐分量严格遵循 .NET 规则，仅支持可选负号 `-`）与轻量 CLDR 复数子集（内置 `zh/ja/ko/vi/th`、`fr/pt`、`ru/uk`、`pl`、`ar` 及默认西欧整数复数规则；其中东亚语言为兼容常见简化模板在精确整数 `1` 时亦允许命中 `one`）。复数分支内支持 `#`、`\#`、`{{...}}` 以及 ICU 单引号字面转义（`'#'`、`'{'`、`'}'`、`''`）。编译期与运行期均强制校验复数分支选择器（仅允许 `zero`/`one`/`two`/`few`/`many`/`other` 或 `=<数字>`，且禁止重复选择器）以及必选 `other` 分支。
+
+> **多模块语言文件目录建议**：当项目包含多个独立 `[LocalizationClass]` 且启用 `ValidateSiblingFiles = true` 时，建议为每个模块单独划分目录（如 `Lang/ModuleA/*.json`、`Lang/ModuleB/*.json`），避免同目录内其他模块主文件被识别为附属语言文件。
 
 ## MSBuild 约定配置属性（零代码模式与自动引入）
 
@@ -121,16 +128,17 @@ using var scopedLang = AppLang.Create(customManager);
 | `HkwLocalizationKeyEnumName` | `{ClassName}Key` | 零代码模式生成的强类型 Key 枚举名 |
 | `HkwLocalizationValidateSiblings` | `true` | 设为 `false` 时关闭同目录附属语言文件的编译期一致性校验 |
 
-## 编译期诊断码 (`HKWLOC001~009`)
+## 编译期诊断码 (`HKWLOC001~010`)
 
 | 诊断码 | 级别 | 说明 |
 | --- | --- | --- |
 | `HKWLOC001` | Error | 本地化 JSON 语法或结构无效（如非字符串叶子、空键、重复键、未闭合注释） |
-| `HKWLOC002` | Error | 展平键产生重复的 C# 标识符、与代理类保留成员名冲突或与 `Format_*` 方法名碰撞 |
+| `HKWLOC002` | Error | 展平键产生重复的 C# 标识符、与代理类/键枚举保留名称冲突或与 `Format_*` 方法名碰撞 |
 | `HKWLOC003` | Error | 附属语言占位符与主语言不一致 |
 | `HKWLOC004` | Warning | 附属语言缺失主语言中定义的键 |
 | `HKWLOC005` | Warning | 附属语言包含主语言中不存在的孤儿键 |
 | `HKWLOC006` | Warning | 未在 `AdditionalFiles` 中找到指定的主语言 JSON 文件 |
 | `HKWLOC007` | Error | `[LocalizationClass]` 标记目标非法（必须为顶层非 `file` 非抽象非泛型非静态 `partial class`，且同命名空间 `KeyEnumName` 不可重复） |
-| `HKWLOC008` | Error | 占位符索引非法或超过上限 (`[0, 31]`)，或模板大括号/复数块语法无效 |
+| `HKWLOC008` | Error | 占位符索引非法或超过上限 (`[0, 31]`)，或模板大括号/对齐/复数块/重复选择器语法无效 |
 | `HKWLOC009` | Warning | 主语言 `SourceFile` 匹配到多个 `AdditionalFiles` 存在歧义 |
+| `HKWLOC010` | Warning | 占位符索引不连续（如仅使用 `{2}` 而跳过了 `{0}`/`{1}`），可能为笔误 |

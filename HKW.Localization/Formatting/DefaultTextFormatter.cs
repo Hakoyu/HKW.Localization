@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 
@@ -8,7 +9,12 @@ namespace HKW.Localization.Formatting;
 /// </summary>
 public sealed class DefaultTextFormatter : ITextFormatter
 {
-    private const int MaxPluralDepth = 8;
+    private const int MaxParsedCacheEntries = 512;
+
+    private readonly ConcurrentDictionary<
+        string,
+        LocalizationTemplateParser.ParsedTemplate
+    > _parsedCache = new(StringComparer.Ordinal);
 
     /// <summary>
     /// 全局共享的默认格式化器单例
@@ -51,37 +57,32 @@ public sealed class DefaultTextFormatter : ITextFormatter
         }
 
         var safeArgs = args ?? [];
+        var hasBraces = template.IndexOf('{') >= 0 || template.IndexOf('}') >= 0;
+        if (hasBraces is false)
+        {
+            formatted = template;
+            return true;
+        }
+
         var hasPluralKeyword =
             template.IndexOf('{') >= 0
             && template.IndexOf(',') >= 0
             && template.IndexOf("plural", StringComparison.OrdinalIgnoreCase) >= 0;
 
-        if (safeArgs.Length == 0 && hasPluralKeyword is false)
-        {
-            if (template.IndexOf('{') < 0 && template.IndexOf('}') < 0)
-            {
-                formatted = template;
-                return true;
-            }
-
-            try
-            {
-                formatted = string.Format(culture, template, safeArgs);
-                return true;
-            }
-            catch (FormatException ex)
-            {
-                error = ex;
-                formatted = template;
-                return false;
-            }
-        }
-
         try
         {
-            var processed = hasPluralKeyword
-                ? ExpandPluralBlocks(template, culture, safeArgs, depth: 0)
-                : template;
+            string processed;
+            if (hasPluralKeyword)
+            {
+                var parsed = GetOrParseTemplate(template);
+                processed = parsed.HasPlural
+                    ? RenderParsedNodes(parsed.Nodes, culture, safeArgs)
+                    : template;
+            }
+            else
+            {
+                processed = template;
+            }
 
             formatted = string.Format(culture, processed, safeArgs);
             return true;
@@ -94,438 +95,120 @@ public sealed class DefaultTextFormatter : ITextFormatter
         }
     }
 
-    private static string ExpandPluralBlocks(
-        string template,
-        CultureInfo culture,
-        object?[] args,
-        int depth
-    )
+    private LocalizationTemplateParser.ParsedTemplate GetOrParseTemplate(string template)
     {
-        if (depth > MaxPluralDepth)
-            throw new FormatException($"Maximum plural nesting depth ({MaxPluralDepth}) exceeded.");
-
-        var sb = new StringBuilder(template.Length);
-        var i = 0;
-        while (i < template.Length)
-        {
-            if (template[i] == '{')
-            {
-                if (i + 1 < template.Length && template[i + 1] == '{')
-                {
-                    sb.Append("{{");
-                    i += 2;
-                    continue;
-                }
-
-                if (
-                    TryParsePluralBlock(
-                        template,
-                        i,
-                        out var argIndex,
-                        out var cases,
-                        out var endIdx,
-                        out var pluralError
-                    )
-                )
-                {
-                    var selected = SelectPluralCase(
-                        cases,
-                        argIndex >= 0 && argIndex < args.Length ? args[argIndex] : null,
-                        culture
-                    );
-                    var expanded = ReplaceHashPlaceholder(selected, argIndex, depth);
-                    if (
-                        expanded.IndexOf('{') >= 0
-                        && expanded.IndexOf(',') >= 0
-                        && expanded.IndexOf("plural", StringComparison.OrdinalIgnoreCase) >= 0
-                    )
-                        expanded = ExpandPluralBlocks(expanded, culture, args, depth + 1);
-                    sb.Append(expanded);
-                    i = endIdx + 1;
-                    continue;
-                }
-
-                if (pluralError is not null)
-                    throw new FormatException(pluralError);
-            }
-            else if (template[i] == '}' && i + 1 < template.Length && template[i + 1] == '}')
-            {
-                sb.Append("}}");
-                i += 2;
-                continue;
-            }
-
-            sb.Append(template[i]);
-            i++;
-        }
-
-        return sb.ToString();
-    }
-
-    private static string ReplaceHashPlaceholder(string body, int argIndex, int depth)
-    {
-        if (body.IndexOf('#') < 0)
-            return body;
-
-        var replacement = "{" + argIndex.ToString(CultureInfo.InvariantCulture) + "}";
-        var sb = new StringBuilder(body.Length + 8);
-        var i = 0;
-
-        while (i < body.Length)
-        {
-            var ch = body[i];
-
-            // 支持 \# 与 ICU '#' 字面转义, 避免破坏字面 # 字符
-            if (ch == '\\' && i + 1 < body.Length && body[i + 1] == '#')
-            {
-                sb.Append('#');
-                i += 2;
-                continue;
-            }
-
-            if (ch == '\'' && i + 2 < body.Length && body[i + 1] == '#' && body[i + 2] == '\'')
-            {
-                sb.Append('#');
-                i += 3;
-                continue;
-            }
-
-            if (ch == '#')
-            {
-                sb.Append(replacement);
-                i++;
-                continue;
-            }
-
-            if (ch == '{')
-            {
-                if (i + 1 < body.Length && body[i + 1] == '{')
-                {
-                    sb.Append("{{");
-                    i += 2;
-                    continue;
-                }
-
-                // 遇到内层复数块时完整原样保留, 避免把内层的 # 替换成外层参数索引
-                if (TryParsePluralBlock(body, i, out _, out _, out var nestedEnd, out _, depth + 1))
-                {
-                    sb.Append(body, i, nestedEnd - i + 1);
-                    i = nestedEnd + 1;
-                    continue;
-                }
-
-                // 普通内层占位符 (如 {0:#.##}) 原样保留至闭合 '}'
-                var closeIdx = i + 1;
-                while (closeIdx < body.Length && body[closeIdx] != '}' && body[closeIdx] != '{')
-                    closeIdx++;
-
-                if (closeIdx < body.Length && body[closeIdx] == '}')
-                {
-                    sb.Append(body, i, closeIdx - i + 1);
-                    i = closeIdx + 1;
-                    continue;
-                }
-
-                sb.Append(ch);
-                i++;
-                continue;
-            }
-
-            if (ch == '}' && i + 1 < body.Length && body[i + 1] == '}')
-            {
-                sb.Append("}}");
-                i += 2;
-                continue;
-            }
-
-            sb.Append(ch);
-            i++;
-        }
-
-        return sb.ToString();
-    }
-
-    private static bool TryParsePluralBlock(
-        string text,
-        int startBrace,
-        out int argIndex,
-        out List<(string Selector, string Body)> cases,
-        out int closingBrace,
-        out string? error,
-        int depth = 0
-    )
-    {
-        argIndex = -1;
-        cases = [];
-        closingBrace = -1;
-        error = null;
-
-        if (depth > MaxPluralDepth)
-        {
-            error = $"Maximum plural nesting depth ({MaxPluralDepth}) exceeded.";
-            return false;
-        }
-
-        var comma1 = FindCommaBeforeCloseBrace(text, startBrace + 1);
-        if (comma1 < 0)
-            return false;
-
-        var idxToken = text.Substring(startBrace + 1, comma1 - startBrace - 1).Trim();
-        if (string.IsNullOrEmpty(idxToken))
-            return false;
-
-        var comma2 = FindCommaBeforeCloseBrace(text, comma1 + 1);
-        if (comma2 < 0)
-            return false;
-
-        var kindToken = text.Substring(comma1 + 1, comma2 - comma1 - 1).Trim();
-        if (string.Equals(kindToken, "plural", StringComparison.OrdinalIgnoreCase) is false)
-            return false;
+        if (_parsedCache.TryGetValue(template, out var cached))
+            return cached;
 
         if (
-            int.TryParse(idxToken, NumberStyles.Integer, CultureInfo.InvariantCulture, out argIndex)
-                is false
-            || argIndex < 0
-        )
-        {
-            error = $"Invalid plural argument index '{idxToken}'.";
-            return false;
-        }
-
-        var pos = comma2 + 1;
-        var hasOtherCase = false;
-        while (pos < text.Length)
-        {
-            while (pos < text.Length && char.IsWhiteSpace(text[pos]))
-                pos++;
-
-            if (pos < text.Length && text[pos] == '}')
-            {
-                if (cases.Count == 0)
-                {
-                    error = "Plural block must contain at least an 'other' branch.";
-                    return false;
-                }
-                if (hasOtherCase is false)
-                {
-                    error = "Plural block must define an 'other' branch.";
-                    return false;
-                }
-
-                closingBrace = pos;
-                return true;
-            }
-
-            var selStart = pos;
-            while (
-                pos < text.Length
-                && text[pos] != '{'
-                && text[pos] != '}'
-                && char.IsWhiteSpace(text[pos]) is false
+            LocalizationTemplateParser.TryParse(
+                template,
+                maxPlaceholderIndex: null,
+                out var parsed,
+                out var errorDetail
             )
-                pos++;
-            var selector = text.Substring(selStart, pos - selStart).Trim();
-
-            while (pos < text.Length && char.IsWhiteSpace(text[pos]))
-                pos++;
-
-            if (pos >= text.Length || text[pos] != '{' || string.IsNullOrEmpty(selector))
-            {
-                error = "Malformed plural case syntax.";
-                return false;
-            }
-
-            if (IsValidPluralSelector(selector) is false)
-            {
-                error = $"Invalid plural selector '{selector}'.";
-                return false;
-            }
-
-            if (string.Equals(selector, "other", StringComparison.OrdinalIgnoreCase))
-                hasOtherCase = true;
-
-            // 读取嵌套平衡大括号内部文本, 遇到内层复数块时递归完整跳过以隔离不同层级的转义大括号
-            if (TryReadPluralCaseBody(text, pos, depth, out var body, out var nextPos) is false)
-            {
-                error = "Unbalanced braces inside plural branch.";
-                return false;
-            }
-
-            pos = nextPos;
-            cases.Add((selector, body));
-        }
-
-        error = "Unterminated plural block.";
-        return false;
-    }
-
-    private static bool TryReadPluralCaseBody(
-        string text,
-        int openBraceIndex,
-        int depth,
-        out string body,
-        out int nextPosition
-    )
-    {
-        body = string.Empty;
-        nextPosition = openBraceIndex;
-        var pos = openBraceIndex + 1;
-        var bodyStart = pos;
-        var escapedCount = 0;
-
-        while (pos < text.Length)
-        {
-            var ch = text[pos];
-            if (ch == '{')
-            {
-                if (pos + 1 < text.Length && text[pos + 1] == '{')
-                {
-                    escapedCount++;
-                    pos += 2;
-                    continue;
-                }
-
-                // 若遇到内层嵌套复数块, 递归完整跳过该复数块以避免其分支语法与外层转义大括号混淆
-                if (
-                    TryParsePluralBlock(
-                        text,
-                        pos,
-                        out _,
-                        out _,
-                        out var nestedPluralEnd,
-                        out var nestedError,
-                        depth + 1
-                    )
-                )
-                {
-                    pos = nestedPluralEnd + 1;
-                    continue;
-                }
-                if (nestedError is not null)
-                    return false;
-
-                // 普通内层占位符 (如 {0}, {0:N2}), 查找到对应闭合 '}'
-                var closeIdx = pos + 1;
-                while (closeIdx < text.Length && text[closeIdx] != '}' && text[closeIdx] != '{')
-                    closeIdx++;
-
-                if (closeIdx >= text.Length || text[closeIdx] != '}')
-                    return false;
-
-                pos = closeIdx + 1;
-                continue;
-            }
-
-            if (ch == '}')
-            {
-                if (escapedCount > 0 && pos + 1 < text.Length && text[pos + 1] == '}')
-                {
-                    escapedCount--;
-                    pos += 2;
-                    continue;
-                }
-
-                if (escapedCount != 0)
-                    return false;
-
-                body = text.Substring(bodyStart, pos - bodyStart);
-                nextPosition = pos + 1;
-                return true;
-            }
-
-            pos++;
-        }
-
-        return false;
-    }
-
-    private static bool IsValidPluralSelector(string selector)
-    {
-        if (
-            string.Equals(selector, "zero", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(selector, "one", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(selector, "two", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(selector, "few", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(selector, "many", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(selector, "other", StringComparison.OrdinalIgnoreCase)
+            is false
         )
         {
-            return true;
+            throw new FormatException(errorDetail ?? "Invalid localization template syntax.");
         }
 
-        if (selector.Length > 1 && selector[0] == '=')
-        {
-            return double.TryParse(
-                    selector.Substring(1),
-                    NumberStyles.Float,
-                    CultureInfo.InvariantCulture,
-                    out var parsed
-                )
-                && double.IsNaN(parsed) is false
-                && double.IsInfinity(parsed) is false;
-        }
+        if (_parsedCache.Count >= MaxParsedCacheEntries)
+            _parsedCache.Clear();
 
-        return false;
+        _parsedCache.TryAdd(template, parsed!);
+        return parsed!;
     }
 
-    private static string SelectPluralCase(
-        List<(string Selector, string Body)> cases,
+    private static string RenderParsedNodes(
+        IReadOnlyList<LocalizationTemplateParser.TemplateNode> nodes,
+        CultureInfo culture,
+        object?[] args
+    )
+    {
+        var sb = new StringBuilder();
+        AppendNodes(sb, nodes, culture, args);
+        return sb.ToString();
+    }
+
+    private static void AppendNodes(
+        StringBuilder sb,
+        IReadOnlyList<LocalizationTemplateParser.TemplateNode> nodes,
+        CultureInfo culture,
+        object?[] args
+    )
+    {
+        for (var i = 0; i < nodes.Count; i++)
+        {
+            var node = nodes[i];
+            if (node is LocalizationTemplateParser.RawFormatNode raw)
+            {
+                sb.Append(raw.Text);
+            }
+            else if (node is LocalizationTemplateParser.PluralHashNode hash)
+            {
+                sb.Append('{');
+                sb.Append(hash.ArgIndex.ToString(CultureInfo.InvariantCulture));
+                sb.Append('}');
+            }
+            else if (node is LocalizationTemplateParser.PluralBlockNode plural)
+            {
+                var rawValue =
+                    plural.ArgIndex >= 0 && plural.ArgIndex < args.Length
+                        ? args[plural.ArgIndex]
+                        : null;
+                var selected = SelectPluralCase(plural.Cases, rawValue, culture);
+                AppendNodes(sb, selected.BodyNodes, culture, args);
+            }
+        }
+    }
+
+    private static LocalizationTemplateParser.PluralCaseNode SelectPluralCase(
+        IReadOnlyList<LocalizationTemplateParser.PluralCaseNode> cases,
         object? rawValue,
         CultureInfo culture
     )
     {
         var hasNumber = TryConvertDouble(rawValue, out var num);
 
-        // 1. 精确数字匹配 (=0, =1, =2)
+        // 1. 精确数字匹配 (=0, =1, =2), 使用解析阶段预计算的 ExactValue
         if (hasNumber)
         {
-            foreach (var (selector, body) in cases)
+            for (var i = 0; i < cases.Count; i++)
             {
-                if (
-                    selector.Length > 1
-                    && selector[0] == '='
-                    && double.TryParse(
-                        selector.Substring(1),
-                        NumberStyles.Any,
-                        CultureInfo.InvariantCulture,
-                        out var target
-                    )
-                    && Math.Abs(num - target) < 1e-9
-                )
-                {
-                    return body;
-                }
+                var item = cases[i];
+                if (item.ExactValue.HasValue && Math.Abs(num - item.ExactValue.Value) < 1e-9)
+                    return item;
             }
         }
 
         // 2. 基于区域文化的 CLDR 复数分类匹配 (zero / one / two / few / many / other)
         var category = hasNumber ? ResolvePluralCategory(num, culture) : "other";
-        foreach (var (selector, body) in cases)
+        for (var i = 0; i < cases.Count; i++)
         {
-            if (string.Equals(selector, category, StringComparison.OrdinalIgnoreCase))
-                return body;
+            var item = cases[i];
+            if (
+                item.ExactValue.HasValue is false
+                && string.Equals(item.Selector, category, StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                return item;
+            }
         }
 
-        foreach (var (selector, body) in cases)
+        for (var i = 0; i < cases.Count; i++)
         {
-            if (string.Equals(selector, "other", StringComparison.OrdinalIgnoreCase))
-                return body;
+            var item = cases[i];
+            if (
+                item.ExactValue.HasValue is false
+                && string.Equals(item.Selector, "other", StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                return item;
+            }
         }
 
-        return cases[cases.Count - 1].Body;
-    }
-
-    private static int FindCommaBeforeCloseBrace(string text, int startIndex)
-    {
-        for (var i = startIndex; i < text.Length; i++)
-        {
-            var ch = text[i];
-            if (ch == ',')
-                return i;
-            if (ch == '}' || ch == '{')
-                return -1;
-        }
-        return -1;
+        return cases[cases.Count - 1];
     }
 
     /// <summary>

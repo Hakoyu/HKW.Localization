@@ -75,10 +75,16 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             .Collect()
             .Select(static (arr, _) => new EquatableArray<LocalizationTargetWithLocation>(arr));
 
-        // 2. 收集 MSBuild 属性约定声明 (可选零代码方式)
-        var msbuildSpec = context.AnalyzerConfigOptionsProvider.Select(
-            static (opts, _) => ExtractMsBuildTarget(opts)
+        // 2. 收集 MSBuild 属性约定声明 (可选零代码方式) 以及编译语言版本 (判断是否支持 C# 8+ 可空注解)
+        var supportsNullableAnnotations = context.ParseOptionsProvider.Select(
+            static (opts, _) =>
+                opts is not CSharpParseOptions csOpts
+                || csOpts.LanguageVersion >= LanguageVersion.CSharp8
         );
+
+        var msbuildSpec = context
+            .AnalyzerConfigOptionsProvider.Combine(supportsNullableAnnotations)
+            .Select(static (pair, _) => ExtractMsBuildTarget(pair.Left, pair.Right));
 
         // 3. 收集并按单文件缓存 JSON 解析结果 (使 CodeGen 与 Diagnostics 共享解析结果, 避免重复解析)
         var parsedJsonFiles = context
@@ -100,7 +106,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             static (spc, data) =>
             {
                 var targets = MergeTargets(data.Left.Left, data.Left.Right);
-                var files = data.Right.AsImmutableArray();
+                var files = data.Right.Array;
                 var usedClasses = new HashSet<string>(StringComparer.Ordinal);
                 var usedKeyEnums = new HashSet<string>(StringComparer.Ordinal);
 
@@ -127,7 +133,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             static (spc, data) =>
             {
                 var targets = MergeTargetsWithLocations(data.Left.Left, data.Left.Right);
-                var files = data.Right.AsImmutableArray();
+                var files = data.Right.Array;
                 var validatedPrimaryPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var reportedInvalidPrimaryPaths = new HashSet<string>(
                     StringComparer.OrdinalIgnoreCase
@@ -159,7 +165,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         LocalizationTarget? msbuildTarget
     )
     {
-        var targets = new List<LocalizationTarget>(classTargets.Length + 1);
+        var targets = new List<LocalizationTarget>(classTargets.Count + 1);
         foreach (var target in classTargets)
             targets.Add(target);
 
@@ -181,7 +187,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         LocalizationTarget? msbuildTarget
     )
     {
-        var targets = new List<LocalizationTargetWithLocation>(classTargets.Length + 1);
+        var targets = new List<LocalizationTargetWithLocation>(classTargets.Count + 1);
         foreach (var target in classTargets)
             targets.Add(target);
 
@@ -266,6 +272,10 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         var finalKeyEnumName = keyEnumName ?? $"{className}Key";
         invalidReason ??= GetIdentifierValidationError(ns, className, finalKeyEnumName);
 
+        var supportsNullableAnnotations =
+            classDecl.SyntaxTree.Options is not CSharpParseOptions csOpts
+            || csOpts.LanguageVersion >= LanguageVersion.CSharp8;
+
         var target = new LocalizationTarget(
             ns,
             className,
@@ -274,12 +284,16 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             scope ?? className,
             finalKeyEnumName,
             validateSiblings,
+            supportsNullableAnnotations,
             invalidReason
         );
         return new LocalizationTargetWithLocation(target, location);
     }
 
-    private static LocalizationTarget? ExtractMsBuildTarget(AnalyzerConfigOptionsProvider provider)
+    private static LocalizationTarget? ExtractMsBuildTarget(
+        AnalyzerConfigOptionsProvider provider,
+        bool supportsNullableAnnotations
+    )
     {
         var global = provider.GlobalOptions;
         if (
@@ -314,6 +328,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             finalScope,
             finalKeyEnum,
             validate,
+            supportsNullableAnnotations,
             GetIdentifierValidationError(finalNamespace, finalClass, finalKeyEnum)
         );
     }
@@ -362,8 +377,11 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         ImmutableArray<ParsedJsonFile> jsonFiles
     )
     {
-        var normalizedTargetSuffix = target.SourceFile.Replace('\\', '/');
+        var normalizedTargetSuffix = NormalizeRelativePath(target.SourceFile);
         var matches = new List<ParsedJsonFile>();
+        if (string.IsNullOrEmpty(normalizedTargetSuffix))
+            return matches;
+
         foreach (var f in jsonFiles)
         {
             var p = f.Path.Replace('\\', '/');
@@ -391,6 +409,15 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         return matches;
     }
 
+    private static string NormalizeRelativePath(string path)
+    {
+        var normalized = path.Replace('\\', '/').Trim();
+        while (normalized.StartsWith("./", StringComparison.Ordinal))
+            normalized = normalized.Substring(2);
+        normalized = normalized.TrimStart('/');
+        return normalized;
+    }
+
     private static List<GeneratedItem> CollectValidItems(
         LocalizationTarget target,
         ParsedJsonFile primaryFile,
@@ -399,7 +426,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
     )
     {
         var primaryFileName = Path.GetFileName(primaryFile.Path);
-        var entries = primaryFile.Entries.AsImmutableArray();
+        var entries = primaryFile.Entries.Array;
         var items = new List<GeneratedItem>(entries.Length);
         var usedMemberNames = new HashSet<string>(StringComparer.Ordinal);
 
@@ -411,6 +438,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             if (
                 ReservedMemberNames.Contains(formatSuffix)
                 || string.Equals(formatSuffix, target.ClassName, StringComparison.Ordinal)
+                || string.Equals(formatSuffix, target.KeyEnumName, StringComparison.Ordinal)
                 || usedMemberNames.Contains(formatSuffix)
             )
             {
@@ -449,6 +477,27 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                 continue;
             }
 
+            if (
+                diagnosticContext is not null
+                && TemplatePlaceholderParser.HasSparsePlaceholders(placeholders)
+            )
+            {
+                var valLoc = CreateJsonLocation(
+                    primaryFile.Path,
+                    entry.ValueSpan,
+                    entry.ValueLineSpan
+                );
+                diagnosticContext.Value.ReportDiagnostic(
+                    Diagnostic.Create(
+                        LocalizationDiagnostics.SparsePlaceholders,
+                        valLoc,
+                        entry.RawKey,
+                        primaryFileName,
+                        string.Join(", ", placeholders)
+                    )
+                );
+            }
+
             string? formatMethodName = null;
             if (placeholders.Count > 0)
             {
@@ -456,6 +505,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                 if (
                     ReservedMemberNames.Contains(formatMethodName)
                     || string.Equals(formatMethodName, target.ClassName, StringComparison.Ordinal)
+                    || string.Equals(formatMethodName, target.KeyEnumName, StringComparison.Ordinal)
                     || usedMemberNames.Contains(formatMethodName)
                 )
                 {

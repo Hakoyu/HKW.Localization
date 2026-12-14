@@ -1,7 +1,8 @@
 namespace HKW.Localization;
 
 /// <summary>
-/// 可插拔本地化数据源接口 (支持内嵌资源, 文件系统, 内存, 插件/Mod 覆盖)
+/// 可插拔本地化数据源接口 (支持内嵌资源, 文件系统, 内存, 插件/Mod 覆盖).
+/// 实现类在 <see cref="DiscoverLanguages"/> 与 <see cref="LoadTable"/> 中不得重入调用 <see cref="LocalizationManager"/> 或 <see cref="ILocalizationScope"/> 的变更 API (如 SetCulture, RegisterProvider, Reload 等).
 /// </summary>
 public interface ILocalizationProvider
 {

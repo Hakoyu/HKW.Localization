@@ -88,24 +88,50 @@ internal sealed class LocalizationScope : ILocalizationScope
             return _providers.Contains(provider);
     }
 
-    public AddProviderResult AddProvider(ILocalizationProvider provider)
+    public readonly struct SnapshotRebuildResult
+    {
+        public string CultureCode { get; }
+        public CultureInfo CultureInfo { get; }
+        public long ScopeVersion { get; }
+
+        public SnapshotRebuildResult(string cultureCode, CultureInfo cultureInfo, long scopeVersion)
+        {
+            CultureCode = cultureCode;
+            CultureInfo = cultureInfo;
+            ScopeVersion = scopeVersion;
+        }
+    }
+
+    public AddProviderResult AddProvider(
+        ILocalizationProvider provider,
+        out SnapshotRebuildResult rebuildResult
+    )
     {
         lock (_providerLock)
         {
             if (_isRemoved)
+            {
+                rebuildResult = default;
                 return AddProviderResult.ScopeRemoved;
+            }
 
             if (_providers.Contains(provider))
+            {
+                rebuildResult = default;
                 return AddProviderResult.Duplicate;
+            }
 
             _providers.Add(provider);
             _providers.Sort((a, b) => a.Priority.CompareTo(b.Priority));
         }
-        RebuildSnapshotFromManager(invalidateProviderCache: false);
+        rebuildResult = RebuildSnapshotFromManager(invalidateProviderCache: false);
         return AddProviderResult.Added;
     }
 
-    public bool RemoveProvider(ILocalizationProvider provider)
+    public bool RemoveProvider(
+        ILocalizationProvider provider,
+        out SnapshotRebuildResult rebuildResult
+    )
     {
         bool removed;
         lock (_providerLock)
@@ -113,8 +139,25 @@ internal sealed class LocalizationScope : ILocalizationScope
             removed = _providers.Remove(provider);
         }
         if (removed)
-            RebuildSnapshotFromManager(invalidateProviderCache: false);
-        return removed;
+        {
+            rebuildResult = RebuildSnapshotFromManager(invalidateProviderCache: false);
+            return true;
+        }
+        rebuildResult = default;
+        return false;
+    }
+
+    public void InvalidateProviderCaches()
+    {
+        ILocalizationProvider[] snapshotProviders;
+        lock (_providerLock)
+            snapshotProviders = _providers.ToArray();
+
+        foreach (var provider in snapshotProviders)
+        {
+            if (provider is IReloadableLocalizationProvider reloadable)
+                reloadable.InvalidateCache();
+        }
     }
 
     public IReadOnlyCollection<(
@@ -135,14 +178,15 @@ internal sealed class LocalizationScope : ILocalizationScope
         return list;
     }
 
-    public long AdvanceNotificationVersion() => Interlocked.Increment(ref _notificationVersion);
-
     public bool IsCurrentNotificationVersion(long version) =>
         Volatile.Read(ref _notificationVersion) == version;
 
-    public void RebuildSnapshotFromManager(bool invalidateProviderCache)
+    public SnapshotRebuildResult RebuildSnapshotFromManager(
+        bool invalidateProviderCache,
+        IReadOnlyDictionary<string, LanguageMetadata>? prebuiltMetadataMap = null
+    )
     {
-        // 串行化快照构建并在锁内拉取最新文化状态与 Provider 列表, 防止并发切换造成旧快照反覆盖新状态
+        // 串行化快照构建并在锁内原子绑定文化状态, 快照与通知版本号, 防止并发交错造成旧事件参数配对到新版本号
         lock (_snapshotLock)
         {
             var (cultureCode, cultureInfo) = _manager.GetCurrentCultureState();
@@ -160,7 +204,11 @@ internal sealed class LocalizationScope : ILocalizationScope
             }
 
             // 按回退链从低优先级到高优先级叠加写入, 保证最终当前语言 + 高优先级 Provider 胜出
-            var fallbackChain = _manager.BuildFallbackChain(cultureCode, includeDefault: true);
+            var fallbackChain = _manager.BuildFallbackChain(
+                cultureCode,
+                includeDefault: true,
+                metadataMap: prebuiltMetadataMap
+            );
             fallbackChain.Reverse();
 
             var merged = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -186,6 +234,8 @@ internal sealed class LocalizationScope : ILocalizationScope
             Volatile.Write(ref _cultureCode, cultureCode);
             Volatile.Write(ref _cultureInfo, cultureInfo);
             Volatile.Write(ref _snapshot, immutable);
+            var scopeVersion = Interlocked.Increment(ref _notificationVersion);
+            return new SnapshotRebuildResult(cultureCode, cultureInfo, scopeVersion);
         }
     }
 
@@ -193,12 +243,12 @@ internal sealed class LocalizationScope : ILocalizationScope
 
     public void Reload(bool notify)
     {
-        RebuildSnapshotFromManager(invalidateProviderCache: true);
+        var rebuild = RebuildSnapshotFromManager(invalidateProviderCache: true);
         var metadataChanged = _manager.RefreshCurrentLanguageMetadataWithChangeDetection(
             out var metadata
         );
         if (notify)
-            NotifyAfterSnapshotChange(notifyManager: metadataChanged, metadata);
+            NotifyAfterSnapshotChange(rebuild, notifyManager: metadataChanged, metadata);
         else if (metadataChanged)
             _manager.NotifyManagerMetadataChanged(metadata);
     }
@@ -206,32 +256,52 @@ internal sealed class LocalizationScope : ILocalizationScope
     public void ReloadAndNotify() => Reload(notify: true);
 
     public void NotifyAfterSnapshotChange(
+        SnapshotRebuildResult rebuild,
         bool notifyManager = false,
         LanguageMetadata? metadata = null
     )
     {
-        var scopeVersion = AdvanceNotificationVersion();
-        string code;
-        CultureInfo info;
+        string managerCode;
+        CultureInfo managerInfo;
         long managerVersion;
         if (notifyManager)
-            (code, info, managerVersion) = _manager.AdvanceNotificationVersion();
+            (managerCode, managerInfo, managerVersion) = _manager.AdvanceNotificationVersion();
         else
-            (code, info, managerVersion) = _manager.GetCurrentCultureStateWithVersion();
+            (managerCode, managerInfo, managerVersion) =
+                _manager.GetCurrentCultureStateWithVersion();
 
-        var args = new CultureChangedEventArgs(
-            code,
-            code,
-            info,
-            metadata ?? _manager.CurrentLanguageMetadata ?? _manager.FindLanguageMetadata(code)
+        var scopeArgs = new CultureChangedEventArgs(
+            rebuild.CultureCode,
+            rebuild.CultureCode,
+            rebuild.CultureInfo,
+            string.Equals(rebuild.CultureCode, managerCode, StringComparison.OrdinalIgnoreCase)
+                ? metadata
+                    ?? _manager.CurrentLanguageMetadata
+                    ?? _manager.FindLanguageMetadata(rebuild.CultureCode)
+                : _manager.FindLanguageMetadata(rebuild.CultureCode)
         );
+        var managerArgs = notifyManager
+            ? new CultureChangedEventArgs(
+                managerCode,
+                managerCode,
+                managerInfo,
+                metadata
+                    ?? _manager.CurrentLanguageMetadata
+                    ?? _manager.FindLanguageMetadata(managerCode)
+            )
+            : null;
+
         _manager.DispatchNotification(() =>
         {
-            if (IsCurrentNotificationVersion(scopeVersion))
-                RaiseCultureChanged(args);
+            if (IsCurrentNotificationVersion(rebuild.ScopeVersion))
+                RaiseCultureChanged(scopeArgs);
 
-            if (notifyManager && _manager.IsCurrentNotificationVersion(managerVersion))
-                _manager.RaiseManagerCultureChanged(args);
+            if (
+                notifyManager
+                && managerArgs is not null
+                && _manager.IsCurrentNotificationVersion(managerVersion)
+            )
+                _manager.RaiseManagerCultureChanged(managerArgs);
         });
     }
 

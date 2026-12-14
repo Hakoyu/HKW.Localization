@@ -123,6 +123,20 @@ internal static class CultureFallbackResolver
                 AddIfNew("en-US");
             else if (string.Equals(candidate, "ja", StringComparison.OrdinalIgnoreCase))
                 AddIfNew("ja-JP");
+            else if (string.Equals(candidate, "ko", StringComparison.OrdinalIgnoreCase))
+                AddIfNew("ko-KR");
+            else if (string.Equals(candidate, "fr", StringComparison.OrdinalIgnoreCase))
+                AddIfNew("fr-FR");
+            else if (string.Equals(candidate, "de", StringComparison.OrdinalIgnoreCase))
+                AddIfNew("de-DE");
+            else if (string.Equals(candidate, "es", StringComparison.OrdinalIgnoreCase))
+                AddIfNew("es-ES");
+            else if (string.Equals(candidate, "pt", StringComparison.OrdinalIgnoreCase))
+                AddIfNew("pt-BR");
+            else if (string.Equals(candidate, "ru", StringComparison.OrdinalIgnoreCase))
+                AddIfNew("ru-RU");
+            else if (string.Equals(candidate, "ar", StringComparison.OrdinalIgnoreCase))
+                AddIfNew("ar-SA");
         }
 
         // 中文区域特殊回退映射

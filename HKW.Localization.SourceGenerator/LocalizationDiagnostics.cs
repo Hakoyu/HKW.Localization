@@ -87,4 +87,13 @@ internal static class LocalizationDiagnostics
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true
     );
+
+    public static readonly DiagnosticDescriptor SparsePlaceholders = new(
+        id: "HKWLOC010",
+        title: "Sparse localization placeholder indexes",
+        messageFormat: "Key '{0}' in '{1}' uses non-contiguous placeholder indexes [{2}], which may indicate a typo",
+        category: "HKW.Localization",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true
+    );
 }
