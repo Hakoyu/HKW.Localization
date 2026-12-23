@@ -9,12 +9,38 @@ namespace HKW.Localization.Formatting;
 /// </summary>
 public sealed class DefaultTextFormatter : ITextFormatter
 {
-    private const int MaxParsedCacheEntries = 512;
+    internal const int MaxGenerationCacheEntries = 1024;
 
-    private readonly ConcurrentDictionary<
-        string,
-        LocalizationTemplateParser.ParsedTemplate
-    > _parsedCache = new(StringComparer.Ordinal);
+    private sealed class GenerationCacheState
+    {
+        public ConcurrentDictionary<string, LocalizationTemplateParser.ParsedTemplate> Hot { get; }
+
+        public ConcurrentDictionary<
+            string,
+            LocalizationTemplateParser.ParsedTemplate
+        >? Cold { get; }
+
+        public GenerationCacheState(
+            ConcurrentDictionary<string, LocalizationTemplateParser.ParsedTemplate> hot,
+            ConcurrentDictionary<string, LocalizationTemplateParser.ParsedTemplate>? cold
+        )
+        {
+            Hot = hot;
+            Cold = cold;
+        }
+    }
+
+#if NET10_0_OR_GREATER
+    private readonly Lock _rotationLock = new();
+#else
+    private readonly object _rotationLock = new();
+#endif
+    private GenerationCacheState _cacheState = new(
+        new ConcurrentDictionary<string, LocalizationTemplateParser.ParsedTemplate>(
+            StringComparer.Ordinal
+        ),
+        cold: null
+    );
 
     /// <summary>
     /// 全局共享的默认格式化器单例
@@ -97,8 +123,15 @@ public sealed class DefaultTextFormatter : ITextFormatter
 
     private LocalizationTemplateParser.ParsedTemplate GetOrParseTemplate(string template)
     {
-        if (_parsedCache.TryGetValue(template, out var cached))
-            return cached;
+        var state = Volatile.Read(ref _cacheState);
+        if (state.Hot.TryGetValue(template, out var hotCached))
+            return hotCached;
+
+        if (state.Cold is not null && state.Cold.TryGetValue(template, out var coldCached))
+        {
+            CacheTemplate(template, coldCached);
+            return coldCached;
+        }
 
         if (
             LocalizationTemplateParser.TryParse(
@@ -113,11 +146,42 @@ public sealed class DefaultTextFormatter : ITextFormatter
             throw new FormatException(errorDetail ?? "Invalid localization template syntax.");
         }
 
-        if (_parsedCache.Count >= MaxParsedCacheEntries)
-            _parsedCache.Clear();
-
-        _parsedCache.TryAdd(template, parsed!);
+        CacheTemplate(template, parsed!);
         return parsed!;
+    }
+
+    private void CacheTemplate(string template, LocalizationTemplateParser.ParsedTemplate parsed)
+    {
+        var state = Volatile.Read(ref _cacheState);
+        if (state.Hot.Count < MaxGenerationCacheEntries)
+        {
+            state.Hot.TryAdd(template, parsed);
+            return;
+        }
+
+        lock (_rotationLock)
+        {
+            state = _cacheState;
+            if (state.Hot.Count >= MaxGenerationCacheEntries)
+            {
+                var nextHot = new ConcurrentDictionary<
+                    string,
+                    LocalizationTemplateParser.ParsedTemplate
+                >(StringComparer.Ordinal);
+                nextHot.TryAdd(template, parsed);
+                Volatile.Write(ref _cacheState, new GenerationCacheState(nextHot, state.Hot));
+                return;
+            }
+
+            state.Hot.TryAdd(template, parsed);
+        }
+    }
+
+    internal bool IsTemplateCached(string template)
+    {
+        var state = Volatile.Read(ref _cacheState);
+        return state.Hot.ContainsKey(template)
+            || (state.Cold is not null && state.Cold.ContainsKey(template));
     }
 
     private static string RenderParsedNodes(

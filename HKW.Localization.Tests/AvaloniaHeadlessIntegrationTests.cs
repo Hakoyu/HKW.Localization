@@ -13,26 +13,106 @@ using HKW.Localization.Providers;
 namespace HKW.Localization.Tests;
 
 [TestClass]
+[DoNotParallelize]
 public sealed class AvaloniaHeadlessIntegrationTests
 {
     private static readonly object SetupLock = new();
+    private static Thread? UiThread;
+    private static readonly ManualResetEventSlim UiReady = new(false);
 
-    [ClassInitialize]
+    [AssemblyInitialize]
     public static void InitializeHeadless(TestContext context)
     {
         lock (SetupLock)
         {
-            if (Application.Current is null)
+            if (UiReady.IsSet)
+                return;
+
+            Exception? startupError = null;
+            UiThread = new Thread(() =>
             {
-                AppBuilder
-                    .Configure<HeadlessTestApplication>()
-                    .UseHeadless(new AvaloniaHeadlessPlatformOptions())
-                    .SetupWithoutStarting();
-            }
+                try
+                {
+                    AppBuilder
+                        .Configure<HeadlessTestApplication>()
+                        .UseHeadless(new AvaloniaHeadlessPlatformOptions())
+                        .StartWithClassicDesktopLifetime(
+                            Array.Empty<string>(),
+                            ShutdownMode.OnExplicitShutdown
+                        );
+                }
+                catch (Exception ex)
+                {
+                    startupError = ex;
+                    UiReady.Set();
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "AvaloniaHeadlessUiThread",
+            };
+            UiThread.Start();
+
+            // 轮询等待 Application.Current 初始化完成并进入 UI 消息循环
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+            while (
+                Application.Current is null && startupError is null && DateTime.UtcNow < deadline
+            )
+                Thread.Sleep(10);
+
+            if (startupError is not null)
+                throw new InvalidOperationException(
+                    "Failed to start Avalonia Headless UI thread.",
+                    startupError
+                );
+
+            Dispatcher.UIThread.Invoke(() => { });
+            UiReady.Set();
         }
     }
 
-    [TestMethod]
+    [AssemblyCleanup]
+    public static void CleanupHeadless()
+    {
+        if (UiReady.IsSet && Application.Current is not null)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (
+                    Application.Current?.ApplicationLifetime
+                    is global::Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop
+                )
+                {
+                    desktop.Shutdown();
+                }
+            });
+            UiThread?.Join(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    private static void FlushUiJobs()
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+            Dispatcher.UIThread.RunJobs();
+        else
+            Dispatcher.UIThread.Invoke(() => Dispatcher.UIThread.RunJobs());
+    }
+
+    private sealed class AvaloniaUiTestMethodAttribute(
+        [System.Runtime.CompilerServices.CallerFilePath] string callerFilePath = "",
+        [System.Runtime.CompilerServices.CallerLineNumber] int callerLineNumber = -1
+    ) : TestMethodAttribute(callerFilePath, callerLineNumber)
+    {
+        public override Task<TestResult[]> ExecuteAsync(ITestMethod testMethod)
+        {
+            if (Dispatcher.UIThread.CheckAccess())
+                return base.ExecuteAsync(testMethod);
+
+            return Dispatcher.UIThread.InvokeAsync(() => base.ExecuteAsync(testMethod));
+        }
+    }
+
+    [AvaloniaUiTestMethod]
     public void LocalizationBehavior_ShouldFollowAttachedVisualTreeAndUnsubscribeWhenDetached()
     {
         var manager = new LocalizationManager();
@@ -64,16 +144,16 @@ public sealed class AvaloniaHeadlessIntegrationTests
         Assert.AreEqual(FlowDirection.RightToLeft, border!.FlowDirection);
 
         manager.SetCulture("en-US");
-        Dispatcher.UIThread.RunJobs();
+        FlushUiJobs();
         Assert.AreEqual(FlowDirection.LeftToRight, border.FlowDirection);
 
         Dispatcher.UIThread.Invoke(() => window!.Close());
         manager.SetCulture("ar-SA");
-        Dispatcher.UIThread.RunJobs();
+        FlushUiJobs();
         Assert.AreEqual(FlowDirection.LeftToRight, border.FlowDirection);
     }
 
-    [TestMethod]
+    [AvaloniaUiTestMethod]
     public void TrExtension_ShouldRefreshAttachedBindingAndKeepParameterSlots()
     {
         var manager = new LocalizationManager();
@@ -116,17 +196,17 @@ public sealed class AvaloniaHeadlessIntegrationTests
             window = new Window { Content = textBlock };
             window.Show();
         });
-        Dispatcher.UIThread.RunJobs();
+        FlushUiJobs();
 
         Assert.AreEqual("成功  / 失败 4", textBlock!.Text);
         manager.SetCulture("en-US");
-        Dispatcher.UIThread.RunJobs();
+        FlushUiJobs();
         Assert.AreEqual("Success  / Fail 4", textBlock.Text);
 
         Dispatcher.UIThread.Invoke(() => window!.Close());
     }
 
-    [TestMethod]
+    [AvaloniaUiTestMethod]
     public void AxamlRuntimeLoader_TrExtensionTypedExtensionAndAutoFlowDirection_ShouldBindAndHotSwitch()
     {
         var previousCulture = LocalizationManager.Default.CurrentCultureCode;
@@ -184,7 +264,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
                 window = new Window { Content = panel };
                 window.Show();
             });
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
 
             Assert.AreEqual(FlowDirection.LeftToRight, panel!.FlowDirection);
             Assert.AreEqual("保存", enumText!.Text);
@@ -193,11 +273,11 @@ public sealed class AvaloniaHeadlessIntegrationTests
 
             // 验证动态 ViewModel 属性变更会实时重新格式化
             Dispatcher.UIThread.Invoke(() => vm.OkCount = 7);
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
             Assert.AreEqual("成功 7 / 失败 9", argText.Text);
 
             LocalizationManager.Default.SetCulture("ar-SA");
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
 
             Assert.AreEqual(FlowDirection.RightToLeft, panel.FlowDirection);
             Assert.AreEqual("حفظ", enumText.Text);
@@ -213,7 +293,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
         }
     }
 
-    [TestMethod]
+    [AvaloniaUiTestMethod]
     public void LocalizationBehavior_HotReloadModifyingRtlMetadata_ShouldUpdateFlowDirection()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocRtlHot_{Guid.NewGuid():N}");
@@ -251,7 +331,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
                 LocalizationBehavior.SetAutoFlowDirection(border, true);
                 window.Show();
             });
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
             Assert.AreEqual(FlowDirection.LeftToRight, border!.FlowDirection);
 
             using var updated = new ManualResetEventSlim(false);
@@ -270,7 +350,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
             while (updated.IsSet is false && DateTime.UtcNow < deadline)
             {
-                Dispatcher.UIThread.RunJobs();
+                FlushUiJobs();
                 Thread.Sleep(25);
             }
 
@@ -278,7 +358,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
                 updated.IsSet,
                 "Expected Manager.CultureChanged after hot-reload modifies $meta.isRtl."
             );
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
             Assert.AreEqual(FlowDirection.RightToLeft, border.FlowDirection);
 
             Dispatcher.UIThread.Invoke(() => window!.Close());
@@ -290,7 +370,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
         }
     }
 
-    [TestMethod]
+    [AvaloniaUiTestMethod]
     public void TrExtension_UnregisteredEnumEmptyKeyAndStaticOnlyArgs_ShouldBehaveSafely()
     {
         var manager = new LocalizationManager();
@@ -344,7 +424,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
             };
             window.Show();
         });
-        Dispatcher.UIThread.RunJobs();
+        FlushUiJobs();
 
         Assert.AreEqual(string.Empty, emptyBlock!.Text);
         Assert.IsEmpty(missingKeys);
@@ -353,7 +433,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
         Dispatcher.UIThread.Invoke(() => window!.Close());
     }
 
-    [TestMethod]
+    [AvaloniaUiTestMethod]
     public void TrExtension_InStyleAndDataTemplate_ShouldBindAndHotSwitchAcrossMultipleInstances()
     {
         var previousCulture = LocalizationManager.Default.CurrentCultureCode;
@@ -424,7 +504,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
                 window = new Window { Content = panel };
                 window.Show();
             });
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
 
             Assert.AreEqual("Styled En", styledA!.Text);
             Assert.AreEqual("Styled En", styledB!.Text);
@@ -432,7 +512,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
             Assert.AreEqual("Item Y", itemB!.Text);
 
             LocalizationManager.Default.SetCulture("zh-Hans");
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
 
             Assert.AreEqual("样式中文", styledA.Text);
             Assert.AreEqual("样式中文", styledB.Text);
@@ -448,7 +528,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
         }
     }
 
-    [TestMethod]
+    [AvaloniaUiTestMethod]
     public void TypedTrExtension_WithDynamicArg_ShouldResolveScopeOnlyOnceAndFormatStaticArgsWithoutMultiBinding()
     {
         var manager = new LocalizationManager();
@@ -480,7 +560,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
         Assert.AreEqual(1, staticExt.ResolveScopeCallCount);
     }
 
-    [TestMethod]
+    [AvaloniaUiTestMethod]
     public void TrExtension_SparseArgSlotsUpToArg3_ShouldPreserveMissingIntermediateSlots()
     {
         var manager = new LocalizationManager();
@@ -511,13 +591,13 @@ public sealed class AvaloniaHeadlessIntegrationTests
             window = new Window { Content = textBlock };
             window.Show();
         });
-        Dispatcher.UIThread.RunJobs();
+        FlushUiJobs();
 
         Assert.AreEqual("[|mid||end]", textBlock!.Text);
         Dispatcher.UIThread.Invoke(() => window!.Close());
     }
 
-    [TestMethod]
+    [AvaloniaUiTestMethod]
     public void UnifiedXmlnsDefinition_ManagerSwitch_AndBindingNotification_ShouldWorkEndToEnd()
     {
         var previousCulture = LocalizationManager.Default.CurrentCultureCode;
@@ -607,7 +687,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
                 window = new Window { Content = panel };
                 window.Show();
             });
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
 
             Assert.AreEqual("Unified Title", unifiedText!.Text);
             Assert.AreEqual(FlowDirection.LeftToRight, panel!.FlowDirection);
@@ -622,7 +702,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
                     fallbackValue: "99"
                 );
             });
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
             Assert.AreEqual("V=99", notificationText.Text);
 
             Dispatcher.UIThread.Invoke(() =>
@@ -632,22 +712,22 @@ public sealed class AvaloniaHeadlessIntegrationTests
                     BindingErrorType.Error
                 );
             });
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
             Assert.AreEqual("V=", notificationText.Text);
 
             // 3. 动态切换 LocalizationBehavior.ManagerProperty 后应自动退订旧 Manager 并响应新 Manager
             Dispatcher.UIThread.Invoke(() => LocalizationBehavior.SetManager(panel!, managerA));
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
             Assert.AreEqual(FlowDirection.LeftToRight, panel.FlowDirection);
 
             Dispatcher.UIThread.Invoke(() => LocalizationBehavior.SetManager(panel!, managerB));
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
             Assert.AreEqual(FlowDirection.RightToLeft, panel.FlowDirection);
 
             // 切换旧 managerA 不应再影响 panel
             managerA.SetCulture("ar-SA");
             managerB.SetCulture("en-US");
-            Dispatcher.UIThread.RunJobs();
+            FlushUiJobs();
             Assert.AreEqual(FlowDirection.LeftToRight, panel.FlowDirection);
 
             Dispatcher.UIThread.Invoke(() => window!.Close());
@@ -659,7 +739,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
         }
     }
 
-    [TestMethod]
+    [AvaloniaUiTestMethod]
     public void CrossScopeParentChangeAndReattach_ShouldSyncTextAndRtlDirection()
     {
         var manager = new LocalizationManager();
@@ -713,7 +793,7 @@ public sealed class AvaloniaHeadlessIntegrationTests
             new Dictionary<string, string>()
         );
         manager.RegisterProvider(metaProvider, notify: false);
-        Dispatcher.UIThread.RunJobs();
+        FlushUiJobs();
 
         Assert.AreEqual("العربية", Dispatcher.UIThread.Invoke(() => textBlock!.Text));
         Assert.AreEqual(
@@ -724,16 +804,104 @@ public sealed class AvaloniaHeadlessIntegrationTests
         // 脱离视觉树后注销元数据提供方, 再重挂视觉树应同步恢复 LTR 与 English
         Dispatcher.UIThread.Invoke(() => window!.Content = null);
         Assert.IsTrue(manager.UnregisterProvider(metaProvider));
-        Dispatcher.UIThread.RunJobs();
+        FlushUiJobs();
 
         Dispatcher.UIThread.Invoke(() => window!.Content = root);
-        Dispatcher.UIThread.RunJobs();
+        FlushUiJobs();
 
         Assert.AreEqual("English", Dispatcher.UIThread.Invoke(() => textBlock!.Text));
         Assert.AreEqual(
             FlowDirection.LeftToRight,
             Dispatcher.UIThread.Invoke(() => root!.FlowDirection)
         );
+
+        Dispatcher.UIThread.Invoke(() => window!.Close());
+    }
+
+    [AvaloniaUiTestMethod]
+    public void TrExtension_ArgsCollectionBeyondFourParameters_ShouldSupportMixedBindingsAndStaticFastPath()
+    {
+        var manager = new LocalizationManager();
+        manager.RegisterProvider(
+            new MemoryLocalizationProvider("MultiArgsScope")
+                .AddLanguage(
+                    new LanguageMetadata("en-US", "English"),
+                    new Dictionary<string, string> { ["Report"] = "{0}|{1}|{2}|{3}|{4}|{5}" }
+                )
+                .AddLanguage(
+                    new LanguageMetadata("zh-Hans", "简体中文"),
+                    new Dictionary<string, string> { ["Report"] = "报告:{0}-{1}-{2}-{3}-{4}-{5}" }
+                )
+        );
+        manager.SetCulture("en-US");
+        AvaloniaLocalizationHost.Initialize(manager);
+
+        // 1. 超过 4 个纯静态参数时仍应走单流 ObserveFormat 快路径 (无需 MultiBinding)
+        var staticExt = new TrExtension("Report")
+        {
+            Scope = "MultiArgsScope",
+            Manager = manager,
+            Arg0 = "S0",
+        };
+        staticExt.Args.Add("Ignored0");
+        staticExt.Args.Add("S1");
+        staticExt.Args.Add("S2");
+        staticExt.Args.Add("S3");
+        staticExt.Args.Add("S4");
+        staticExt.Args.Add("S5");
+
+        var staticBindingObj = staticExt.ProvideValue(null!);
+        Assert.IsInstanceOfType<BindingBase>(staticBindingObj);
+        Assert.IsNotInstanceOfType<MultiBinding>(staticBindingObj);
+
+        // 2. Arg0..Arg3 与 Args 混合动态 Binding (共 6 个参数槽位)
+        var vm = new SampleViewModel { OkCount = 10 };
+        var dynamicExt = new TrExtension("Report")
+        {
+            Scope = "MultiArgsScope",
+            Manager = manager,
+            Arg0 = "Override0",
+            Arg2 = new Binding(nameof(SampleViewModel.OkCount)) { Source = vm },
+        };
+        dynamicExt.Args.Add("Base0");
+        dynamicExt.Args.Add("A1");
+        dynamicExt.Args.Add("Base2");
+        dynamicExt.Args.Add(null); // 槽位 3 留空应保留为空字符串
+        dynamicExt.Args.Add("A4");
+        dynamicExt.Args.Add(new Binding(nameof(SampleViewModel.OkCount)) { Source = vm });
+
+        var multiBinding = (MultiBinding)dynamicExt.ProvideValue(null!);
+        // 1 个模板流 + 2 个动态参数绑定 (槽位 2 与槽位 5)
+        Assert.HasCount(3, multiBinding.Bindings);
+
+        Window? window = null;
+        TextBlock? staticBlock = null;
+        TextBlock? dynamicBlock = null;
+        Dispatcher.UIThread.Invoke(() =>
+        {
+            staticBlock = new TextBlock();
+            staticBlock.Bind(TextBlock.TextProperty, (BindingBase)staticBindingObj);
+            dynamicBlock = new TextBlock();
+            dynamicBlock.Bind(TextBlock.TextProperty, multiBinding);
+            window = new Window
+            {
+                Content = new StackPanel { Children = { staticBlock, dynamicBlock } },
+            };
+            window.Show();
+        });
+        FlushUiJobs();
+
+        Assert.AreEqual("S0|S1|S2|S3|S4|S5", staticBlock!.Text);
+        Assert.AreEqual("Override0|A1|10||A4|10", dynamicBlock!.Text);
+
+        Dispatcher.UIThread.Invoke(() => vm.OkCount = 25);
+        FlushUiJobs();
+        Assert.AreEqual("Override0|A1|25||A4|25", dynamicBlock.Text);
+
+        manager.SetCulture("zh-Hans");
+        FlushUiJobs();
+        Assert.AreEqual("报告:S0-S1-S2-S3-S4-S5", staticBlock.Text);
+        Assert.AreEqual("报告:Override0-A1-25--A4-25", dynamicBlock.Text);
 
         Dispatcher.UIThread.Invoke(() => window!.Close());
     }

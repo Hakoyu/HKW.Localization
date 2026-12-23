@@ -54,6 +54,13 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         "value__",
     };
 
+    private static readonly string[] TrackedClassDiagnosticIds =
+    [
+        LocalizationDiagnostics.PrimaryFileNotFound.Id,
+        LocalizationDiagnostics.InvalidClassDeclaration.Id,
+        LocalizationDiagnostics.AmbiguousPrimaryFile.Id,
+    ];
+
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
         // 1. 收集所有标记了 [LocalizationClass] 的类声明 (全值相等模型以保证增量缓存命中)
@@ -63,8 +70,8 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                 predicate: static (node, _) => node is ClassDeclarationSyntax,
                 transform: static (ctx, _) => ExtractClassTarget(ctx)
             )
-            .Where(static x => x is not null)
-            .Select(static (x, _) => x!);
+            .Where(static x => x.HasValue)
+            .Select(static (x, _) => x!.Value);
 
         // 代码生成模型剥离源码行号位置信息, 防止文件上方增删空行或注释触发全量代码重算
         var codeGenClassSpecs = classSpecsWithLocations
@@ -112,19 +119,22 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             .Collect()
             .Select(static (arr, _) => new EquatableArray<ParsedJsonFile>(arr));
 
-        var declaredUserTypeNames = context
+        // 4. 纯语法级提取顶层非泛型用户类型全限定名, 彻底消除全编译单元 GetDeclaredSymbol 语义扫描开销
+        var declaredTopLevelUserTypeNames = context
             .SyntaxProvider.CreateSyntaxProvider(
-                predicate: static (node, _) =>
-                    node is BaseTypeDeclarationSyntax || node is DelegateDeclarationSyntax,
-                transform: static (ctx, _) =>
-                    ctx.SemanticModel.GetDeclaredSymbol(ctx.Node)?.ToDisplayString()
+                predicate: static (node, _) => IsCandidateTopLevelTypeSyntax(node),
+                transform: static (ctx, _) => ExtractSyntaxQualifiedTypeName(ctx.Node)
             )
             .Where(static name => string.IsNullOrEmpty(name) is false)
             .Select(static (name, _) => name!)
             .Collect()
             .Select(
                 static (names, _) =>
-                    new EquatableArray<string>(names.OrderBy(name => name, StringComparer.Ordinal))
+                    new EquatableArray<string>(
+                        names
+                            .Distinct(StringComparer.Ordinal)
+                            .OrderBy(name => name, StringComparer.Ordinal)
+                    )
             );
 
         var generatedKeyEnumNames = codeGenClassSpecs
@@ -141,7 +151,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                     )
             );
 
-        var relevantUserTypeNames = declaredUserTypeNames
+        var relevantUserTypeNames = declaredTopLevelUserTypeNames
             .Combine(generatedKeyEnumNames)
             .Select(
                 static (pair, _) =>
@@ -224,6 +234,89 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         );
     }
 
+    private static bool IsCandidateTopLevelTypeSyntax(SyntaxNode node)
+    {
+        if (node.Parent is BaseTypeDeclarationSyntax)
+            return false;
+
+        if (node is TypeDeclarationSyntax typeDecl)
+            return typeDecl.TypeParameterList is null;
+
+        if (node is EnumDeclarationSyntax)
+            return true;
+
+        if (node is DelegateDeclarationSyntax delegateDecl)
+            return delegateDecl.TypeParameterList is null;
+
+        return false;
+    }
+
+    private static string? ExtractSyntaxQualifiedTypeName(SyntaxNode node)
+    {
+        var simpleName = ExtractSyntaxSimpleName(node);
+        if (string.IsNullOrEmpty(simpleName))
+            return null;
+
+        List<string>? namespaceSegments = null;
+        for (var current = node.Parent; current is not null; current = current.Parent)
+        {
+            if (current is BaseNamespaceDeclarationSyntax nsDecl)
+            {
+                var segment = FormatSyntaxName(nsDecl.Name);
+                if (string.IsNullOrEmpty(segment) is false)
+                {
+                    namespaceSegments ??= [];
+                    namespaceSegments.Add(segment);
+                }
+            }
+            else if (current is BaseTypeDeclarationSyntax)
+            {
+                return null;
+            }
+        }
+
+        if (namespaceSegments is null || namespaceSegments.Count == 0)
+            return simpleName;
+
+        namespaceSegments.Reverse();
+        return $"{string.Join(".", namespaceSegments)}.{simpleName}";
+    }
+
+    private static string? ExtractSyntaxSimpleName(SyntaxNode node)
+    {
+        if (node is BaseTypeDeclarationSyntax baseType)
+            return baseType.Identifier.ValueText;
+        if (node is DelegateDeclarationSyntax delegateDecl)
+            return delegateDecl.Identifier.ValueText;
+        return null;
+    }
+
+    private static string FormatSyntaxName(NameSyntax nameSyntax) =>
+        nameSyntax switch
+        {
+            IdentifierNameSyntax id => id.Identifier.ValueText,
+            QualifiedNameSyntax q => $"{FormatSyntaxName(q.Left)}.{q.Right.Identifier.ValueText}",
+            AliasQualifiedNameSyntax a => a.Name.Identifier.ValueText,
+            _ => nameSyntax.ToString(),
+        };
+
+    private static string ExtractNamespaceMetadataName(INamespaceSymbol namespaceSymbol)
+    {
+        if (namespaceSymbol.IsGlobalNamespace)
+            return string.Empty;
+
+        var segments = new List<string>();
+        for (
+            var current = namespaceSymbol;
+            current is { IsGlobalNamespace: false };
+            current = current.ContainingNamespace
+        )
+            segments.Add(current.Name);
+
+        segments.Reverse();
+        return string.Join(".", segments);
+    }
+
     private static HashSet<string> CollectDeclaredClassNames(
         IEnumerable<LocalizationTarget> targets
     )
@@ -290,28 +383,6 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
     private static string GetQualifiedTypeName(string ns, string typeName) =>
         string.IsNullOrEmpty(ns) ? typeName : $"{ns}.{typeName}";
 
-    private static List<LocalizationTarget> MergeTargets(
-        EquatableArray<LocalizationTarget> classTargets,
-        LocalizationTarget? msbuildTarget
-    )
-    {
-        var targets = new List<LocalizationTarget>(classTargets.Count + 1);
-        foreach (var target in classTargets)
-            targets.Add(target);
-
-        if (msbuildTarget is not null)
-        {
-            var alreadyDeclared = targets.Any(t =>
-                string.Equals(t.Namespace, msbuildTarget.Namespace, StringComparison.Ordinal)
-                && string.Equals(t.ClassName, msbuildTarget.ClassName, StringComparison.Ordinal)
-            );
-            if (alreadyDeclared is false)
-                targets.Add(msbuildTarget);
-        }
-
-        return targets;
-    }
-
     private static List<LocalizationTargetWithLocation> MergeTargetsWithLocations(
         EquatableArray<LocalizationTargetWithLocation> classTargets,
         LocalizationTarget? msbuildTarget
@@ -321,18 +392,44 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         foreach (var target in classTargets)
             targets.Add(target);
 
-        if (msbuildTarget is not null)
+        if (msbuildTarget.HasValue)
         {
+            var msbuildValue = msbuildTarget.Value;
             var alreadyDeclared = targets.Any(t =>
-                string.Equals(t.Target.Namespace, msbuildTarget.Namespace, StringComparison.Ordinal)
+                string.Equals(t.Target.Namespace, msbuildValue.Namespace, StringComparison.Ordinal)
                 && string.Equals(
                     t.Target.ClassName,
-                    msbuildTarget.ClassName,
+                    msbuildValue.ClassName,
                     StringComparison.Ordinal
                 )
             );
             if (alreadyDeclared is false)
-                targets.Add(new LocalizationTargetWithLocation(msbuildTarget, null));
+                targets.Add(
+                    new LocalizationTargetWithLocation(msbuildValue, DiagnosticLocationInfo.None)
+                );
+        }
+
+        return targets;
+    }
+
+    private static List<LocalizationTarget> MergeTargets(
+        EquatableArray<LocalizationTarget> classTargets,
+        LocalizationTarget? msbuildTarget
+    )
+    {
+        var targets = new List<LocalizationTarget>(classTargets.Count + 1);
+        foreach (var target in classTargets)
+            targets.Add(target);
+
+        if (msbuildTarget.HasValue)
+        {
+            var msbuildValue = msbuildTarget.Value;
+            var alreadyDeclared = targets.Any(t =>
+                string.Equals(t.Namespace, msbuildValue.Namespace, StringComparison.Ordinal)
+                && string.Equals(t.ClassName, msbuildValue.ClassName, StringComparison.Ordinal)
+            );
+            if (alreadyDeclared is false)
+                targets.Add(msbuildValue);
         }
 
         return targets;
@@ -354,7 +451,10 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         if (attr is null)
             return null;
 
-        var location = CreateLocationInfo(classDecl.Identifier.GetLocation());
+        var location = DiagnosticLocationInfo.Create(
+            classDecl.Identifier.GetLocation(),
+            TrackedClassDiagnosticIds
+        );
 
         string? invalidReason = null;
         if (classDecl.Modifiers.Any(SyntaxKind.PartialKeyword) is false)
@@ -394,12 +494,10 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         scope = string.IsNullOrWhiteSpace(scope) ? null : scope!.Trim();
         keyEnumName = string.IsNullOrWhiteSpace(keyEnumName) ? null : keyEnumName!.Trim();
 
-        var ns = classSymbol.ContainingNamespace.IsGlobalNamespace
-            ? string.Empty
-            : classSymbol.ContainingNamespace.ToDisplayString();
+        var ns = ExtractNamespaceMetadataName(classSymbol.ContainingNamespace);
         var className = classSymbol.Name;
         var accessibility = classSymbol.DeclaredAccessibility.ToCode();
-        var finalKeyEnumName = keyEnumName ?? $"{className}Key";
+        var finalKeyEnumName = (keyEnumName ?? $"{className}Key").GetIdentifierValue();
         invalidReason ??= GetIdentifierValidationError(ns, className, finalKeyEnumName);
 
         var supportsNullableAnnotations =
@@ -446,12 +544,17 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         global.TryGetValue("build_property.HkwLocalizationKeyEnumName", out var keyEnumName);
         global.TryGetValue("build_property.HkwLocalizationValidateSiblings", out var validateRaw);
 
-        var finalNamespace = string.IsNullOrWhiteSpace(ns) ? "Localization" : ns!.Trim();
-        var finalClass = string.IsNullOrWhiteSpace(className) ? "Lang" : className!.Trim();
+        var rawNamespace = string.IsNullOrWhiteSpace(ns) ? "Localization" : ns!.Trim();
+        var finalNamespace = string.IsNullOrEmpty(rawNamespace)
+            ? string.Empty
+            : string.Join(".", rawNamespace.Split('.').Select(static s => s.GetIdentifierValue()));
+        var finalClass = (
+            string.IsNullOrWhiteSpace(className) ? "Lang" : className!.Trim()
+        ).GetIdentifierValue();
         var finalScope = string.IsNullOrWhiteSpace(scope) ? finalClass : scope!.Trim();
-        var finalKeyEnum = string.IsNullOrWhiteSpace(keyEnumName)
-            ? $"{finalClass}Key"
-            : keyEnumName!.Trim();
+        var finalKeyEnum = (
+            string.IsNullOrWhiteSpace(keyEnumName) ? $"{finalClass}Key" : keyEnumName!.Trim()
+        ).GetIdentifierValue();
         var validate =
             string.Equals(validateRaw, "false", StringComparison.OrdinalIgnoreCase) is false;
 
@@ -494,18 +597,6 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             .All(part =>
                 string.IsNullOrEmpty(part) is false && SyntaxFacts.IsValidIdentifier(part)
             );
-    }
-
-    private static DiagnosticLocationInfo? CreateLocationInfo(Location location)
-    {
-        if (location == Location.None)
-            return null;
-
-        var lineSpan = location.GetLineSpan();
-        if (string.IsNullOrEmpty(lineSpan.Path))
-            return null;
-
-        return new DiagnosticLocationInfo(lineSpan.Path, location.SourceSpan, lineSpan.Span);
     }
 
     private static List<ParsedJsonFile> MatchPrimaryFiles(
@@ -700,9 +791,8 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             primaryByRawKey: null
         );
 
-        var source = LocalizationSourceWriter.Write(target, items);
-        var hintPrefix = GetQualifiedTypeName(target.Namespace, target.ClassName);
-        spc.AddSource($"{hintPrefix}.Localization.g.cs", SourceText.From(source, Encoding.UTF8));
+        var generatedFile = LocalizationSourceWriter.Build(target, items);
+        generatedFile.AddTo(spc);
     }
 
     private static void ReportDiagnosticsForTarget(
@@ -718,7 +808,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
     )
     {
         var target = targetWithLocation.Target;
-        var targetLocation = targetWithLocation.Location?.ToLocation() ?? Location.None;
+        var targetLocation = targetWithLocation.Location;
 
         if (
             TryClaimTargetTypeNames(
@@ -732,43 +822,40 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             is false
         )
         {
-            spc.ReportDiagnostic(
-                Diagnostic.Create(
+            targetLocation
+                .CreateDiagnostic(
                     LocalizationDiagnostics.InvalidClassDeclaration,
-                    targetLocation,
                     target.ClassName,
                     conflictReason
                 )
-            );
+                .ReportTo(spc);
             return;
         }
 
         var matches = MatchPrimaryFiles(target, jsonFiles);
         if (matches.Count == 0)
         {
-            spc.ReportDiagnostic(
-                Diagnostic.Create(
+            targetLocation
+                .CreateDiagnostic(
                     LocalizationDiagnostics.PrimaryFileNotFound,
-                    targetLocation,
                     target.SourceFile,
                     target.ClassName
                 )
-            );
+                .ReportTo(spc);
             return;
         }
 
         if (matches.Count > 1)
         {
             var matchedPaths = string.Join(", ", matches.Select(m => m.Path));
-            spc.ReportDiagnostic(
-                Diagnostic.Create(
+            targetLocation
+                .CreateDiagnostic(
                     LocalizationDiagnostics.AmbiguousPrimaryFile,
-                    targetLocation,
                     target.SourceFile,
                     target.ClassName,
                     matchedPaths
                 )
-            );
+                .ReportTo(spc);
         }
 
         var primaryFile = matches[0];

@@ -10,8 +10,7 @@
     <PackageProjectUrl>https://github.com/Hakoyu/HKW.Localization</PackageProjectUrl>
     <RepositoryUrl>https://github.com/Hakoyu/HKW.Localization</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <IncludeSymbols>true</IncludeSymbols>
-    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <DebugType>embedded</DebugType>
     <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
     <Deterministic>true</Deterministic>
     <PathMap Condition="'$(CI)' == 'true' and '$(SolutionDir)' != ''">$(SolutionDir)=/_/</PathMap>

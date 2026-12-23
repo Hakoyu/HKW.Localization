@@ -4,13 +4,14 @@
 
 ## 包组成
 
-- **`HKW.Localization`**：零 UI 依赖的核心运行时（`net10.0;net8.0;netstandard2.0`，支持 AOT/裁剪，多模块作用域 `ILocalizationScope`、分层数据源 `ILocalizationProvider`、多级语言回退链、线程安全无锁快照、可插拔 `ITextFormatter`、`IObservable<string>` 响应式订阅、零反射 `LocalizationKeyRegistry` 及错误/缺键诊断事件）。
-- **`HKW.Localization.SourceGenerator`**：Roslyn 增量源生成器（最低兼容 `Microsoft.CodeAnalysis.CSharp 4.8.0`，零第三方运行时 DLL 依赖，生成代码兼容 C# 7.3+ 及现代可空注解），支持 `[LocalizationClass]` 与 MSBuild 约定双轨接入，自动生成带默认原文 XML 摘要的强类型枚举与代理类（支持全局单例 `Instance` 及可释放自定义作用域工厂 `Create(...)`）、精确参数个数的 `Format_*` 方法、零反射枚举自动注册，以及编译期附属语言缺键/占位符/孤儿键/稀疏索引体检（`HKWLOC0001~0010`）。
-- **`HKW.Localization.Avalonia`**：Avalonia 12+ 适配层（`net10.0;net8.0`，支持 AOT/裁剪），提供统一 XAML 命名空间 `xmlns:loc="https://github.com/Hakoyu/HKW.Localization"`、零反射热切换标记扩展 `{loc:Tr ...}`（同时支持字符串键与已注册强类型枚举键，支持 `Arg0..Arg3` 最多 4 个动态 `Binding` 或静态常量参数并保留缺失槽位索引）与 `TypedTrExtension<TKeyEnum>` 基类、UI 线程调度与遵循视觉树生命周期的自动 RTL `FlowDirection`。
+- **`HKW.Localization`**：开箱即用的核心运行时 + 内嵌 Roslyn 增量源生成器（运行时支持 `net10.0;net8.0;netstandard2.0` 与 AOT/裁剪，零 UI 依赖；包内自带 `analyzers/dotnet/cs/HKW.Localization.SourceGenerator.dll` 与 `buildTransitive/HKW.Localization.targets`，最低兼容 `Microsoft.CodeAnalysis.CSharp 4.8.0`，零第三方运行时穿透依赖）。提供多模块作用域 `ILocalizationScope`、分层数据源 `ILocalizationProvider`、多级语言回退链、线程安全无锁快照、带双代桶 AST 缓存的可插拔 `ITextFormatter`、`IObservable<string>` 响应式订阅、零反射 `LocalizationKeyRegistry`、错误/缺键诊断事件，以及 `[LocalizationClass]` / MSBuild 双轨强类型代码生成与编译期附属语言静态体检（`HKWLOC0001~0010`，支持 `#pragma warning disable` 精确抑制）。
+- **`HKW.Localization.Avalonia`**：Avalonia 12+ 适配层（`net10.0;net8.0`，支持 AOT/裁剪，传递引用 `HKW.Localization` 及其内嵌源生成器），提供统一 XAML 命名空间 `xmlns:loc="https://github.com/Hakoyu/HKW.Localization"`、零反射热切换标记扩展 `{loc:Tr ...}`（同时支持字符串键与已注册强类型枚举键，支持 `Arg0..Arg3` 快捷槽位与任意长度 `Args` 参数集合并保留缺失槽位索引）与 `TypedTrExtension<TKeyEnum>` 基类、UI 线程调度与遵循视觉树生命周期的自动 RTL `FlowDirection`。
 
 ## 快速上手
 
-### 1. 在 `.csproj` 中配置语言文件
+### 1. 安装 NuGet 包并在 `.csproj` 中配置语言文件
+
+纯 .NET / 控制台 / 后端或共享类库安装 **`HKW.Localization`**；Avalonia 项目直接安装 **`HKW.Localization.Avalonia`**（会自动传递启用内嵌源生成器与 MSBuild `buildTransitive` 规则）：
 
 ```xml
 <ItemGroup>
@@ -19,7 +20,7 @@
 </ItemGroup>
 ```
 
-> 或直接配置 `<HkwLocalizationDirectory>Lang</HkwLocalizationDirectory>`，由 `HKW.Localization.SourceGenerator` 的 `buildTransitive` 自动安全引入；如仅需编译期校验与外部磁盘加载而不嵌入程序集，可设置 `<HkwLocalizationAutoEmbed>false</HkwLocalizationAutoEmbed>`。
+> 或直接配置 `<HkwLocalizationDirectory>Lang</HkwLocalizationDirectory>`，由 `HKW.Localization` 包内的 `buildTransitive/HKW.Localization.targets` 自动安全引入；如仅需编译期校验与外部磁盘加载而不嵌入程序集，可设置 `<HkwLocalizationAutoEmbed>false</HkwLocalizationAutoEmbed>`。未显式声明 `$meta.code` 的内嵌 JSON 资源文件名建议使用标准连字符区域码（如 `zh-Hans.json`、`en-US.json`），避免在文件名中使用额外点号。
 
 ### 2. 编写嵌套 JSON 语言包
 
@@ -92,7 +93,7 @@ using var scopedLang = AppLang.Create(customManager);
 <Button Content="{loc:Tr {x:Static lang:AppLangKey.Common_Save}}" />
 <Button Content="{loc:Tr {x:Static lang:AppLangKey.Common_Save}, Scope=MyApp}" />
 
-<!-- 通用 TrExtension: 按字符串键 + 动态绑定/静态常量参数 (支持 Arg0..Arg3 共 4 个参数槽位) -->
+<!-- 通用 TrExtension: 按字符串键 + 动态绑定/静态常量参数 (支持 Arg0..Arg3 快捷槽位, 超过 4 个参数可通过 Args 集合传入) -->
 <TextBlock Text="{loc:Tr Common.FoundItems, Scope=MyApp, Arg0={Binding Count}}" />
 <TextBlock Text="{loc:Tr Common.Summary, Scope=MyApp, Arg0={Binding OkCount}, Arg1=0}" />
 
@@ -108,13 +109,13 @@ using var scopedLang = AppLang.Create(customManager);
 
 区域回退链内置中文繁简互退策略（如 `zh-TW` / `zh-Hant` 依次回退 `zh-Hant -> zh-TW -> zh-Hans -> zh -> DefaultFallbackCulture`）以及常见语言默认区域映射（`en -> en-US`、`ja -> ja-JP`、`ko -> ko-KR`、`fr -> fr-FR`、`de -> de-DE`、`es -> es-ES`、`pt -> pt-BR`、`ru -> ru-RU`、`ar -> ar-SA`）；如需自定义父级回退链，可在语言文件 `$meta.parent` 中显式覆盖。
 
-默认 `DefaultTextFormatter` 与源生成器共享同一套模板解析器（带内置有界 AST 缓存），支持标准索引格式（对齐分量严格遵循 .NET 规则，仅支持可选负号 `-`）与轻量 CLDR 复数子集（内置 `zh/ja/ko/vi/th`、`fr/pt`、`ru/uk`、`pl`、`ar` 及默认西欧整数复数规则；其中东亚语言为兼容常见简化模板在精确整数 `1` 时亦允许命中 `one`）。精确匹配选择器（`=<数字>`）与整数复数分类均采用严格数值相等（区分整型/`decimal` 与有限浮点，非整数小数与超安全范围浮点均归入 `other`，不使用容差近似）。复数分支内支持 `#`、`\#`、`{{...}}` 以及 ICU 单引号字面转义（`'#'`、`'{'`、`'}'`、`''`）。编译期与运行期均强制校验复数分支选择器（仅允许 `zero`/`one`/`two`/`few`/`many`/`other` 或 `=<数字>`，且禁止重复选择器）以及必选 `other` 分支。
+默认 `DefaultTextFormatter` 与源生成器共享同一套模板解析器（内置双代桶交替 AST 缓存，兼顾有界内存与热点模板长驻），支持标准索引格式（对齐分量严格遵循 .NET 规则，仅支持可选负号 `-`）与轻量 CLDR 复数子集（内置 `zh/ja/ko/vi/th`、`fr/pt`、`ru/uk`、`pl`、`ar` 及默认西欧整数复数规则；其中东亚语言为兼容常见简化模板在精确整数 `1` 时亦允许命中 `one`）。精确匹配选择器（`=<数字>`）与整数复数分类均采用严格数值相等（区分整型/`decimal` 与有限浮点，非整数小数与超安全范围浮点均归入 `other`，不使用容差近似）。复数分支内支持 `#`（等价于对应复数参数的 `{n}` 通用格式；如需千分位或小数格式修饰可直接在分支内写 `{0:N0}`）、`\#`、`{{...}}` 以及 ICU 单引号字面转义（`'#'`、`'{'`、`'}'`、`''`）。编译期与运行期均强制校验复数分支选择器（仅允许 `zero`/`one`/`two`/`few`/`many`/`other` 或 `=<数字>`，且禁止重复选择器）以及必选 `other` 分支。
 
 > **多模块语言文件目录建议**：当项目包含多个独立 `[LocalizationClass]` 且启用 `ValidateSiblingFiles = true` 时，建议为每个模块单独划分目录（如 `Lang/ModuleA/*.json`、`Lang/ModuleB/*.json`），避免同目录内其他模块主文件被识别为附属语言文件。
 
 ## MSBuild 约定配置属性（零代码模式与自动引入）
 
-安装 `HKW.Localization.SourceGenerator` 后，可在 `.csproj` 的 `<PropertyGroup>` 中使用以下属性自动引入语言包或免写 `[LocalizationClass]` 声明：
+安装 `HKW.Localization`（或 `HKW.Localization.Avalonia`）后，可在 `.csproj` 的 `<PropertyGroup>` 中使用以下属性自动引入语言包或免写 `[LocalizationClass]` 声明：
 
 | MSBuild 属性 | 默认值 | 说明 |
 | --- | --- | --- |

@@ -7,7 +7,8 @@ namespace HKW.Localization.Avalonia.Extensions;
 
 /// <summary>
 /// 通用零反射热切换本地化标记扩展基类 (业务项目可继承为 5 行强类型枚举特化版本, 如 {loc:AppTr Studio_ExportCurrent}).
-/// 参数槽位 Arg0..Arg3 按最高非 null 槽位确定参数数量: 中间未设置的槽位以空字符串占位, 尾部未设置槽位不参与格式化;
+/// 参数槽位支持 Arg0..Arg3 快捷属性与任意长度 Args 集合: 按最高有效槽位确定参数数量 (索引 0..3 优先使用非 null 的 Arg0..Arg3, 否则回退读取 Args[i]);
+/// 中间未设置的槽位以空字符串占位, 尾部未设置槽位不参与格式化;
 /// 动态绑定产生的 AvaloniaProperty.UnsetValue 与无效 BindingNotification 会自动清洗为空字符串.
 /// </summary>
 public abstract class LocalizedTextExtensionBase : MarkupExtension
@@ -31,6 +32,11 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
     /// 格式化参数 3 (支持 BindingBase 动态绑定或静态常量值)
     /// </summary>
     public object? Arg3 { get; set; }
+
+    /// <summary>
+    /// 扩展格式化参数集合 (支持超过 4 个参数的静态常量或 BindingBase 动态绑定, 可与 Arg0..Arg3 组合使用)
+    /// </summary>
+    public IList<object?> Args { get; } = new List<object?>();
 
     /// <summary>
     /// 子类实现: 返回对应键的响应式文本流
@@ -149,11 +155,13 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
         List<BindingBase> DynamicBindings
     ) CollectArgPlan()
     {
-        var args = new[] { Arg0, Arg1, Arg2, Arg3 };
+        var inlineArgs = new[] { Arg0, Arg1, Arg2, Arg3 };
+        var extraCount = Args?.Count ?? 0;
+        var candidateCount = Math.Max(inlineArgs.Length, extraCount);
         var lastIndex = -1;
-        for (var i = args.Length - 1; i >= 0; i--)
+        for (var i = candidateCount - 1; i >= 0; i--)
         {
-            if (args[i] is not null)
+            if (ResolveRawArgSlot(i, inlineArgs) is not null)
             {
                 lastIndex = i;
                 break;
@@ -163,7 +171,7 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
         if (lastIndex < 0)
             return (0, [], [], []);
 
-        // 保留参数槽位, 防止仅设置 Arg1 时被错误压缩为格式化参数 {0}
+        // 保留参数槽位, 防止仅设置 Arg1 或稀疏槽位时被错误压缩为格式化参数 {0}
         var slotCount = lastIndex + 1;
         var slotIsDynamic = new bool[slotCount];
         var staticValues = new object?[slotCount];
@@ -171,7 +179,7 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
 
         for (var i = 0; i < slotCount; i++)
         {
-            var arg = args[i];
+            var arg = ResolveRawArgSlot(i, inlineArgs);
             if (arg is BindingBase binding)
             {
                 slotIsDynamic[i] = true;
@@ -184,6 +192,17 @@ public abstract class LocalizedTextExtensionBase : MarkupExtension
             }
         }
         return (slotCount, slotIsDynamic, staticValues, dynamicBindings);
+    }
+
+    private object? ResolveRawArgSlot(int index, object?[] inlineArgs)
+    {
+        if (index < inlineArgs.Length && inlineArgs[index] is not null)
+            return inlineArgs[index];
+
+        if (Args is not null && index < Args.Count)
+            return Args[index];
+
+        return null;
     }
 }
 

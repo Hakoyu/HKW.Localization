@@ -1,16 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>netstandard2.0</TargetFramework>
+    <IsPackable>false</IsPackable>
     <IsRoslynComponent>true</IsRoslynComponent>
     <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
-    <IncludeBuildOutput>false</IncludeBuildOutput>
-    <DevelopmentDependency>true</DevelopmentDependency>
-    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
-    <PackageDescription>Roslyn incremental source generator for HKW.Localization with compile-time sibling language validation.</PackageDescription>
-    <PackageTags>Localization;I18N;SourceGenerator;Roslyn;HKW</PackageTags>
-    <PackageReadmeFile>README.md</PackageReadmeFile>
-    <DebugType>embedded</DebugType>
-    <IncludeSymbols>false</IncludeSymbols>
+    <ProduceReferenceAssembly>true</ProduceReferenceAssembly>
   </PropertyGroup>
 
   <ItemGroup>
@@ -32,21 +26,6 @@
       Version="3.3.4"
       PrivateAssets="all"
     />
-    <PackageReference Include="HKW.SourceGeneratorUtils" Version="0.3.0" PrivateAssets="all" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <None Include="..\README.md" Pack="true" PackagePath="\" />
-    <None
-      Include="$(OutputPath)\$(AssemblyName).dll"
-      Pack="true"
-      PackagePath="analyzers/dotnet/cs"
-      Visible="false"
-    />
-    <None
-      Include="buildTransitive\HKW.Localization.SourceGenerator.targets"
-      Pack="true"
-      PackagePath="buildTransitive"
-    />
+    <PackageReference Include="HKW.SourceGeneratorUtils" Version="0.3.2" PrivateAssets="all" />
   </ItemGroup>
 </Project>

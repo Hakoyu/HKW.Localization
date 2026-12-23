@@ -4,12 +4,13 @@
     <PackageDescription>Avalonia UI bindings, markup extensions, RTL FlowDirection and hot-reload integration for HKW.Localization.</PackageDescription>
     <PackageTags>Localization;I18N;Avalonia;HKW</PackageTags>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <ProduceReferenceAssembly>true</ProduceReferenceAssembly>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\HKW.Localization\HKW.Localization.csproj" />
+    <ProjectReference Include="..\HKW.Localization\HKW.Localization.csproj" PrivateAssets="none" />
     <PackageReference Include="Avalonia" Version="12.2.1" />
     <None Include="..\README.md" Pack="true" PackagePath="\" />
   </ItemGroup>

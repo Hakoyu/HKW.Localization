@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Data;
 using Avalonia.Media;
+using Avalonia.Threading;
 using HKW.Localization.Avalonia;
 using HKW.Localization.Avalonia.Extensions;
 using HKW.Localization.Formatting;
@@ -590,21 +591,37 @@ public class LocalizationRuntimeTests
         manager.RegisterProvider(provider);
         manager.SetCulture("ar-SA");
 
-        var control = new Border();
-        LocalizationBehavior.SetManager(control, manager);
-        LocalizationBehavior.SetAutoFlowDirection(control, true);
+        Border? control = null;
+        Dispatcher.UIThread.Invoke(() =>
+        {
+            control = new Border();
+            LocalizationBehavior.SetManager(control, manager);
+            LocalizationBehavior.SetAutoFlowDirection(control, true);
+        });
 
         // 设置属性时应立即同步当前语言的 FlowDirection
-        Assert.AreEqual(FlowDirection.RightToLeft, control.FlowDirection);
+        Assert.AreEqual(
+            FlowDirection.RightToLeft,
+            Dispatcher.UIThread.Invoke(() => control!.FlowDirection)
+        );
 
         // 未附着到视觉树时不强订阅 manager.CultureChanged, 避免永久内存泄漏
         manager.SetCulture("en-US");
-        Assert.AreEqual(FlowDirection.RightToLeft, control.FlowDirection);
+        Assert.AreEqual(
+            FlowDirection.RightToLeft,
+            Dispatcher.UIThread.Invoke(() => control!.FlowDirection)
+        );
 
         // 关闭后再打开可重新同步最新方向
-        LocalizationBehavior.SetAutoFlowDirection(control, false);
-        LocalizationBehavior.SetAutoFlowDirection(control, true);
-        Assert.AreEqual(FlowDirection.LeftToRight, control.FlowDirection);
+        Dispatcher.UIThread.Invoke(() =>
+        {
+            LocalizationBehavior.SetAutoFlowDirection(control!, false);
+            LocalizationBehavior.SetAutoFlowDirection(control!, true);
+        });
+        Assert.AreEqual(
+            FlowDirection.LeftToRight,
+            Dispatcher.UIThread.Invoke(() => control!.FlowDirection)
+        );
     }
 
     [TestMethod]
@@ -1662,6 +1679,7 @@ public class LocalizationRuntimeTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public void SetCulture_AutoForceReload_ShouldInvalidateCachesBeforeResolving()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocAutoForce_{Guid.NewGuid():N}");
@@ -2097,6 +2115,87 @@ public class LocalizationRuntimeTests
                 CultureInfo.InvariantCulture,
                 [0d]
             )
+        );
+    }
+
+    [TestMethod]
+    public void RuntimeAndAvaloniaAssemblies_ShouldNotReferenceRoslynOrContainGenerators()
+    {
+        var assemblies = new[]
+        {
+            typeof(LocalizationManager).Assembly,
+            typeof(AvaloniaLocalizationHost).Assembly,
+        };
+
+        foreach (var assembly in assemblies)
+        {
+            var referencedNames = assembly
+                .GetReferencedAssemblies()
+                .Select(static name => name.Name)
+                .ToArray();
+
+            Assert.IsFalse(
+                referencedNames.Any(static name =>
+                    name is not null
+                    && (
+                        name.StartsWith("Microsoft.CodeAnalysis", StringComparison.Ordinal)
+                        || string.Equals(name, "HKW.SourceGeneratorUtils", StringComparison.Ordinal)
+                    )
+                ),
+                $"Runtime assembly '{assembly.GetName().Name}' should not reference Roslyn or HKW.SourceGeneratorUtils, actual: {string.Join(", ", referencedNames)}"
+            );
+
+            var allTypes = assembly.GetTypes();
+            Assert.IsFalse(
+                allTypes.Any(static type =>
+                    typeof(Microsoft.CodeAnalysis.IIncrementalGenerator).IsAssignableFrom(type)
+                ),
+                $"Runtime assembly '{assembly.GetName().Name}' should not contain Roslyn source generator types."
+            );
+        }
+    }
+
+    [TestMethod]
+    public void DefaultTextFormatter_TwoGenerationCache_ShouldRetainHotTemplateAcrossBucketRotations()
+    {
+        var formatter = new DefaultTextFormatter();
+        var en = CultureInfo.GetCultureInfo("en-US");
+        const string hotTemplate =
+            "{0, plural, =0{no hot items} one{1 hot item} other{# hot items}}";
+
+        Assert.AreEqual("1 hot item", formatter.Format(hotTemplate, en, [1]));
+        Assert.IsTrue(formatter.IsTemplateCached(hotTemplate));
+
+        // 填充第一代桶直至触发轮转降级到二代冷桶, hotTemplate 仍应保留在冷桶中
+        for (var i = 0; i < DefaultTextFormatter.MaxGenerationCacheEntries; i++)
+        {
+            var filler = $"{{0, plural, one{{gen1-{i}}} other{{# gen1-{i}}}}}";
+            Assert.AreEqual($"2 gen1-{i}", formatter.Format(filler, en, [2]));
+        }
+
+        Assert.IsTrue(
+            formatter.IsTemplateCached(hotTemplate),
+            "Hot template should survive first generation rotation inside cold bucket."
+        );
+
+        // 访问冷桶中的 hotTemplate 应将其自动晋升至新一代热桶
+        Assert.AreEqual("5 hot items", formatter.Format(hotTemplate, en, [5]));
+
+        // 再次写满热桶触发第二次轮转: 已晋升的 hotTemplate 依然存活, 而首轮未再访问的冷模板被平滑淘汰
+        const string staleTemplate = "{0, plural, one{gen1-0} other{# gen1-0}}";
+        for (var i = 0; i < DefaultTextFormatter.MaxGenerationCacheEntries; i++)
+        {
+            var filler = $"{{0, plural, one{{gen2-{i}}} other{{# gen2-{i}}}}}";
+            Assert.AreEqual($"3 gen2-{i}", formatter.Format(filler, en, [3]));
+        }
+
+        Assert.IsTrue(
+            formatter.IsTemplateCached(hotTemplate),
+            "Promoted hot template should survive second generation rotation."
+        );
+        Assert.IsFalse(
+            formatter.IsTemplateCached(staleTemplate),
+            "Unreferenced cold template should be evicted after two rotations."
         );
     }
 

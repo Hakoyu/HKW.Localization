@@ -12,13 +12,13 @@
     <PackageReference Include="Avalonia.Markup.Xaml.Loader" Version="12.2.1" />
     <PackageReference
       Include="HKW.SourceGeneratorUtils"
-      Version="0.3.0"
+      Version="0.3.2"
       ExcludeAssets="contentFiles"
       PrivateAssets="all"
     />
     <PackageReference
       Include="HKW.SourceGeneratorUtils.Testing"
-      Version="0.3.0"
+      Version="0.3.2"
       PrivateAssets="all"
     />
   </ItemGroup>

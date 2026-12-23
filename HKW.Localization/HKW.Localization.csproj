@@ -1,13 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFrameworks>net10.0;net8.0;netstandard2.0</TargetFrameworks>
-    <PackageDescription>A lightweight, zero-reflection, strongly-typed modular localization runtime for .NET.</PackageDescription>
+    <PackageId>HKW.Localization</PackageId>
+    <PackageDescription>A lightweight, zero-reflection, strongly-typed modular localization runtime and source generator for .NET.</PackageDescription>
     <PackageTags>Localization;I18N;SourceGenerator;HKW</PackageTags>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <ProduceReferenceAssembly>true</ProduceReferenceAssembly>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <IsAotCompatible
       Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))"
       >true</IsAotCompatible>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);IncludeGeneratorAnalyzers</TargetsForTfmSpecificContentInPackage>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
@@ -19,7 +22,38 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference
+      Include="..\HKW.Localization.SourceGenerator\HKW.Localization.SourceGenerator.csproj"
+      ReferenceOutputAssembly="false"
+    />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Include="..\README.md" Pack="true" PackagePath="\" />
+    <None
+      Include="buildTransitive\HKW.Localization.targets"
+      Pack="true"
+      PackagePath="buildTransitive"
+    />
     <None Include="..\Directory.Build.props" />
   </ItemGroup>
+
+  <Target Name="IncludeGeneratorAnalyzers" Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <PropertyGroup>
+      <GeneratorAssemblyPath>$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', '..', 'HKW.Localization.SourceGenerator', 'bin', '$(Configuration)', 'netstandard2.0', 'HKW.Localization.SourceGenerator.dll'))</GeneratorAssemblyPath>
+    </PropertyGroup>
+
+    <Error
+      Text="Generator assembly not found at $(GeneratorAssemblyPath). Ensure HKW.Localization.SourceGenerator is built before packing."
+      Condition="!Exists('$(GeneratorAssemblyPath)')"
+    />
+
+    <ItemGroup>
+      <!-- 将源生成器 DLL 打入 NuGet 分析器目录, 安装主包即可自动启用源生成器 -->
+      <TfmSpecificPackageFile
+        Include="$(GeneratorAssemblyPath)"
+        PackagePath="analyzers/dotnet/cs/HKW.Localization.SourceGenerator.dll"
+      />
+    </ItemGroup>
+  </Target>
 </Project>

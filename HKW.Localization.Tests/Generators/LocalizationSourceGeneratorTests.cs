@@ -1149,9 +1149,9 @@ public class LocalizationSourceGeneratorTests
             var genDll = typeof(LocalizationSourceGenerator).Assembly.Location;
             var targetsFile = Path.Combine(
                 FindRepoRoot(),
-                "HKW.Localization.SourceGenerator",
+                "HKW.Localization",
                 "buildTransitive",
-                "HKW.Localization.SourceGenerator.targets"
+                "HKW.Localization.targets"
             );
 
             File.WriteAllText(Path.Combine(langDir, "en.json"), """{ "Hello": "Hello {0}" }""");
@@ -1215,6 +1215,160 @@ public class LocalizationSourceGeneratorTests
         {
             if (Directory.Exists(tempDir))
                 Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void Generator_PragmaWarningDisableAndSafeHintNameAndSyntaxCollisionScan_ShouldWork()
+    {
+        // 1. #pragma warning disable 应能抑制类声明位置上的 Warning 诊断 (如 HKWLOC0006 / HKWLOC0009)
+        const string suppressedSource = """
+            using HKW.Localization;
+            namespace Demo;
+            #pragma warning disable HKWLOC0006
+            [LocalizationClass(SourceFile = "missing.json")]
+            public partial class SuppressedMissingLang;
+            #pragma warning restore HKWLOC0006
+            """;
+
+        var suppressedResult = RunGenerator(suppressedSource, []);
+        Assert.IsFalse(
+            suppressedResult.Diagnostics.Any(d => d.Id == "HKWLOC0006"),
+            "Expected HKWLOC0006 to be suppressed by #pragma warning disable."
+        );
+
+        // 2. 超长命名空间应使用带确定性哈希的 SafeHintName 截断以避免文件系统路径超长
+        var longNamespace = string.Join(".", Enumerable.Repeat("VeryLongNamespaceSegment", 8));
+        var longSource = $$"""
+            using HKW.Localization;
+            namespace {{longNamespace}}
+            {
+                [LocalizationClass(SourceFile = "en.json")]
+                public partial class LongNamespaceLang;
+            }
+            """;
+        var longResult = RunGenerator(
+            longSource,
+            [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", """{ "Ok": "OK" }""")]
+        );
+        Assert.IsEmpty(longResult.Diagnostics);
+        Assert.HasCount(1, longResult.GeneratedTrees);
+        var hintFileName = Path.GetFileName(longResult.GeneratedTrees[0].FilePath);
+        Assert.IsTrue(
+            hintFileName.Length <= 120,
+            $"Expected safe hint name length <= 120, actual {hintFileName.Length}: {hintFileName}"
+        );
+        StringAssert.EndsWith(hintFileName, ".Localization.g.cs");
+
+        // 2b. 带 @ 关键字转义的命名空间与类型声明应能正确识别命名冲突并报告 HKWLOC0007
+        const string verbatimConflictSource = """
+            using HKW.Localization;
+            namespace @Demo.@event
+            {
+                public sealed class @VerbatimLangKey { }
+                [LocalizationClass(SourceFile = "en.json")]
+                public partial class VerbatimLang;
+            }
+            """;
+        var verbatimConflictRun = TestHelper.RunGenerator<LocalizationSourceGenerator>(
+            sources: [verbatimConflictSource],
+            additionalReferences: GetLocalizationReferences(),
+            additionalTexts:
+            [
+                new InMemoryAdditionalText(@"C:\fake\Lang\en.json", """{ "Ok": "OK" }"""),
+            ]
+        );
+        Assert.IsTrue(verbatimConflictRun.Diagnostics.Any(d => d.Id == "HKWLOC0007"));
+        Assert.IsEmpty(verbatimConflictRun.RunResult.GeneratedTrees);
+
+        const string verbatimValidSource = """
+            using HKW.Localization;
+            namespace @Demo.@event
+            {
+                [LocalizationClass(SourceFile = "en.json", KeyEnumName = "@return")]
+                public partial class @class;
+            }
+            """;
+        var verbatimValidRun = TestHelper.RunGenerator<LocalizationSourceGenerator>(
+            sources: [verbatimValidSource],
+            additionalReferences: GetLocalizationReferences(),
+            additionalTexts:
+            [
+                new InMemoryAdditionalText(@"C:\fake\Lang\en.json", """{ "Ok": "OK" }"""),
+            ]
+        );
+        Assert.IsEmpty(verbatimValidRun.Diagnostics);
+        Assert.HasCount(1, verbatimValidRun.RunResult.GeneratedTrees);
+        var verbatimErrors = verbatimValidRun
+            .OutputCompilation.GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.IsEmpty(
+            verbatimErrors,
+            string.Join(Environment.NewLine, verbatimErrors.Select(e => e.ToString()))
+        );
+
+        // 3. 在其他语法树新增或修改无关普通类/嵌套类/泛型类时, LocalizationCodeGen 应命中增量缓存
+        const string langTreeSource = """
+            using HKW.Localization;
+            namespace Demo.Sub;
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class IncrementalLang;
+            """;
+        const string businessTreeV1 = """
+            namespace Demo.Sub
+            {
+                public sealed class BusinessService { public int Version => 1; }
+                public sealed class IncrementalLangKey<T> { }
+                public sealed class OuterContainer { public enum IncrementalLangKey { A } }
+            }
+            """;
+        const string businessTreeV2 = """
+            namespace Demo.Sub
+            {
+                public sealed class BusinessService { public int Version => 2; }
+                public sealed class AnotherUnrelatedModel { public string Name { get; set; } = ""; }
+                public sealed class IncrementalLangKey<T> { }
+                public sealed class OuterContainer { public enum IncrementalLangKey { A, B } }
+            }
+            """;
+
+        var treeLang = CSharpSyntaxTree.ParseText(langTreeSource, path: @"C:\fake\LangDecl.cs");
+        var treeBiz1 = CSharpSyntaxTree.ParseText(businessTreeV1, path: @"C:\fake\Biz.cs");
+        var compilation1 = TestHelper.CreateCompilation(
+            syntaxTrees: [treeLang, treeBiz1],
+            assemblyName: "IncrementalSyntaxScanAssembly",
+            additionalReferences: GetLocalizationReferences()
+        );
+
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            generators: [new LocalizationSourceGenerator().AsSourceGenerator()],
+            additionalTexts:
+            [
+                new InMemoryAdditionalText(@"C:\fake\Lang\en.json", """{ "Ok": "OK" }"""),
+            ],
+            driverOptions: new GeneratorDriverOptions(
+                IncrementalGeneratorOutputKind.None,
+                trackIncrementalGeneratorSteps: true
+            )
+        );
+        driver = driver.RunGenerators(compilation1);
+        Assert.IsEmpty(driver.GetRunResult().Diagnostics);
+
+        var treeBiz2 = CSharpSyntaxTree.ParseText(businessTreeV2, path: @"C:\fake\Biz.cs");
+        var compilation2 = compilation1.ReplaceSyntaxTree(treeBiz1, treeBiz2);
+        driver = driver.RunGenerators(compilation2);
+        var secondRun = driver.GetRunResult().Results[0];
+        Assert.IsTrue(
+            secondRun.TrackedSteps.TryGetValue("LocalizationCodeGen", out var codeGenSteps)
+        );
+        foreach (var output in codeGenSteps.SelectMany(s => s.Outputs))
+        {
+            Assert.AreEqual(
+                IncrementalStepRunReason.Cached,
+                output.Reason,
+                "Expected LocalizationCodeGen to remain cached when unrelated business types change."
+            );
         }
     }
 
