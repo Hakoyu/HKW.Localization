@@ -5,13 +5,13 @@
 
 Rule ID | Category | Severity | Notes
 --------|----------|----------|-------
-HKWLOC001 | HKW.Localization | Error | Invalid localization JSON
-HKWLOC002 | HKW.Localization | Error | Duplicate or reserved localization identifier
-HKWLOC003 | HKW.Localization | Error | Localization placeholder mismatch
-HKWLOC004 | HKW.Localization | Warning | Missing translation key in sibling language file
-HKWLOC005 | HKW.Localization | Warning | Orphan translation key in sibling language file
-HKWLOC006 | HKW.Localization | Warning | Primary localization file not found
-HKWLOC007 | HKW.Localization | Error | Invalid LocalizationClass declaration
-HKWLOC008 | HKW.Localization | Error | Invalid localization placeholder or template
-HKWLOC009 | HKW.Localization | Warning | Ambiguous primary localization file match
-HKWLOC010 | HKW.Localization | Warning | Sparse localization placeholder indexes
+HKWLOC0001 | HKW.Localization | Error | Invalid localization JSON
+HKWLOC0002 | HKW.Localization | Error | Duplicate or reserved localization identifier
+HKWLOC0003 | HKW.Localization | Error | Localization placeholder mismatch
+HKWLOC0004 | HKW.Localization | Warning | Missing translation key in sibling language file
+HKWLOC0005 | HKW.Localization | Warning | Orphan translation key in sibling language file
+HKWLOC0006 | HKW.Localization | Warning | Primary localization file not found
+HKWLOC0007 | HKW.Localization | Error | Invalid LocalizationClass declaration
+HKWLOC0008 | HKW.Localization | Error | Invalid localization placeholder or template
+HKWLOC0009 | HKW.Localization | Warning | Ambiguous primary localization file match
+HKWLOC0010 | HKW.Localization | Warning | Sparse localization placeholder indexes

@@ -5,7 +5,7 @@
 ## 包组成
 
 - **`HKW.Localization`**：零 UI 依赖的核心运行时（`net10.0;net8.0;netstandard2.0`，支持 AOT/裁剪，多模块作用域 `ILocalizationScope`、分层数据源 `ILocalizationProvider`、多级语言回退链、线程安全无锁快照、可插拔 `ITextFormatter`、`IObservable<string>` 响应式订阅、零反射 `LocalizationKeyRegistry` 及错误/缺键诊断事件）。
-- **`HKW.Localization.SourceGenerator`**：Roslyn 增量源生成器（最低兼容 `Microsoft.CodeAnalysis.CSharp 4.8.0`，零第三方运行时 DLL 依赖，生成代码兼容 C# 7.3+ 及现代可空注解），支持 `[LocalizationClass]` 与 MSBuild 约定双轨接入，自动生成带默认原文 XML 摘要的强类型枚举与代理类（支持全局单例 `Instance` 及可释放自定义作用域工厂 `Create(...)`）、精确参数个数的 `Format_*` 方法、零反射枚举自动注册，以及编译期附属语言缺键/占位符/孤儿键/稀疏索引体检（`HKWLOC001~010`）。
+- **`HKW.Localization.SourceGenerator`**：Roslyn 增量源生成器（最低兼容 `Microsoft.CodeAnalysis.CSharp 4.8.0`，零第三方运行时 DLL 依赖，生成代码兼容 C# 7.3+ 及现代可空注解），支持 `[LocalizationClass]` 与 MSBuild 约定双轨接入，自动生成带默认原文 XML 摘要的强类型枚举与代理类（支持全局单例 `Instance` 及可释放自定义作用域工厂 `Create(...)`）、精确参数个数的 `Format_*` 方法、零反射枚举自动注册，以及编译期附属语言缺键/占位符/孤儿键/稀疏索引体检（`HKWLOC0001~0010`）。
 - **`HKW.Localization.Avalonia`**：Avalonia 12+ 适配层（`net10.0;net8.0`，支持 AOT/裁剪），提供统一 XAML 命名空间 `xmlns:loc="https://github.com/Hakoyu/HKW.Localization"`、零反射热切换标记扩展 `{loc:Tr ...}`（同时支持字符串键与已注册强类型枚举键，支持 `Arg0..Arg3` 最多 4 个动态 `Binding` 或静态常量参数并保留缺失槽位索引）与 `TypedTrExtension<TKeyEnum>` 基类、UI 线程调度与遵循视觉树生命周期的自动 RTL `FlowDirection`。
 
 ## 快速上手
@@ -77,11 +77,11 @@ LocalizationManager.Default.SetCulture("en-US");
 using var scopedLang = AppLang.Create(customManager);
 ```
 
-> `LocalizationManager` 默认当前文化与 `DefaultFallbackCulture` 均为 `"en"`（与 `[LocalizationClass]` 默认 `SourceFile = "en.json"` 对齐），可按需在启动时调用 `SetCulture(...)` 或调整 `DefaultFallbackCulture`。`SetCulture`、`ResolveCultureCode` 与 `DefaultFallbackCulture` 均严格拒绝 `null` 或空白字符串（抛出 `ArgumentException`），仅显式传入 `"Auto"` 时按系统 UI 文化自动匹配。
+> `LocalizationManager` 默认当前文化与 `DefaultFallbackCulture` 均为 `"en"`（与 `[LocalizationClass]` 默认 `SourceFile = "en.json"` 对齐），可按需在启动时调用 `SetCulture(...)` 或调整 `DefaultFallbackCulture`。`SetCulture`、`ResolveCultureCode` 与 `DefaultFallbackCulture` 均严格拒绝 `null` 或空白字符串（抛出 `ArgumentException`），仅显式传入 `"Auto"` 时按系统 UI 文化自动匹配；调用 `SetCulture("Auto", forceReload: true)` 时会先失效全部数据源缓存再重新匹配系统语言。
 >
-> `AppLang.Create(...)` 创建的独立代理实例可通过 `scopedLang.BoundScope` 直接访问其绑定的 `ILocalizationScope`；插件卸载释放空闲作用域时，可先注销数据源再调用 `LocalizationManager.TryRemoveScope(...)` 与 `LocalizationKeyRegistry.UnregisterEnum<TKeyEnum>()`。
+> `AppLang.Create(...)` 创建的独立代理实例可通过 `scopedLang.BoundScope` 直接访问其绑定的 `ILocalizationScope`；插件卸载释放空闲作用域时，可先注销数据源再调用 `LocalizationManager.TryRemoveScope(...)` 与 `LocalizationKeyRegistry.UnregisterEnum<TKeyEnum>()`。注意：`TryRemoveScope(...)` 移除后旧作用域引用将不再参与后续切换，请勿在仍使用全局单例 `AppLang.Instance` 时移除其对应作用域；需要同进程热装卸的插件模块请改用 `AppLang.Create(...)` 并在卸载前释放代理、重新加载时重新创建。此外，源生成器生成的键枚举底层整数按主语言 JSON 条目顺序分配，不保证跨版本稳定，跨版本持久化请保存原始键字符串与作用域名称。
 >
-> 对 `net5.0+` 消费方，生成器通过 `[ModuleInitializer]` 自动完成枚举注册。对于 `netstandard2.0` / .NET Framework 项目（或由 `netstandard2.0` 共享类库定义枚举并交由 Avalonia 使用的场景），若仅使用强类型枚举而从未触及 `AppLang` 类型，请在启动阶段显式调用 `AppLang.RegisterKeyMapping()`。
+> 对 `net5.0+` 且语言版本为 C# 9.0+ 的消费方，生成器通过 `[ModuleInitializer]` 自动完成枚举注册。对于 `netstandard2.0` / .NET Framework 项目、将 `<LangVersion>` 锁定在 C# 9.0 以下（如 C# 7.3 / 8.0）的项目，或由 `netstandard2.0` 共享类库定义枚举并交由 Avalonia 使用的场景，若仅使用强类型枚举而从未触及 `AppLang` 类型，请在启动阶段显式调用 `AppLang.RegisterKeyMapping()`。
 
 ### 5. 在 AXAML 中零反射热切换绑定
 
@@ -104,11 +104,11 @@ using var scopedLang = AppLang.Create(customManager);
         loc:LocalizationBehavior.AutoFlowDirection="True" />
 ```
 
-`RegisterProvider(provider)` 与 `ILocalizationScope.Reload()` 默认在刷新快照后广播作用域变更通知（若当前语言的 `LanguageMetadata` 发生变化，还会同步广播 `LocalizationManager.CultureChanged`）。如需仅预加载但暂不广播，可调用 `RegisterProvider(provider, notify: false)` 或 `scope.Reload(notify: false)`，之后再调用 `scope.Reload()` 或 `ReloadAllScopes()`。注销可释放数据源（如 `FileSystemJsonLocalizationProvider`）时可调用 `UnregisterProvider(provider, dispose: true)` 自动释放底层监听句柄。`ILocalizationScope` 同时支持索引器 `scope["Common.Save"]` 与 `GetAllKeys()` 快照键枚举，`MemoryLocalizationProvider` 支持 `RemoveLanguage(...)` 与 `Clear()`。
+`RegisterProvider(provider)` 与 `ILocalizationScope.Reload()` 默认在刷新快照后广播作用域变更通知（若当前语言的 `LanguageMetadata` 发生变化，还会同步广播 `LocalizationManager.CultureChanged`；若全局回退链变化波及同管理器下的其他作用域，相关作用域亦会同步重建快照并广播通知）。传入 `notify: false`（`RegisterProvider(provider, notify: false)` 或 `scope.Reload(notify: false)`）仅抑制**当前变更作用域自身**的 `CultureChanged` 通知——若本次变更修改了当前语言 `LanguageMetadata`（如 RTL 方向）或改变了其他作用域的有效回退链，仍会通知 `LocalizationManager.CultureChanged` 或受波及作用域，以保证全局元数据与跨模块译文一致。磁盘热重载期间若已加载的 JSON 文件因编辑器保存中间态暂时损坏，将上报 `ErrorOccurred` 并按文件保留上一版有效译文，直至文件恢复有效或确认被删除。注销可释放数据源（如 `FileSystemJsonLocalizationProvider`）时可调用 `UnregisterProvider(provider, dispose: true)` 自动释放底层监听句柄。`ILocalizationScope` 同时支持索引器 `scope["Common.Save"]` 与 `GetAllKeys()` 快照键枚举，`MemoryLocalizationProvider` 支持 `RemoveLanguage(...)` 与 `Clear()`。
 
 区域回退链内置中文繁简互退策略（如 `zh-TW` / `zh-Hant` 依次回退 `zh-Hant -> zh-TW -> zh-Hans -> zh -> DefaultFallbackCulture`）以及常见语言默认区域映射（`en -> en-US`、`ja -> ja-JP`、`ko -> ko-KR`、`fr -> fr-FR`、`de -> de-DE`、`es -> es-ES`、`pt -> pt-BR`、`ru -> ru-RU`、`ar -> ar-SA`）；如需自定义父级回退链，可在语言文件 `$meta.parent` 中显式覆盖。
 
-默认 `DefaultTextFormatter` 与源生成器共享同一套模板解析器（带内置有界 AST 缓存），支持标准索引格式（对齐分量严格遵循 .NET 规则，仅支持可选负号 `-`）与轻量 CLDR 复数子集（内置 `zh/ja/ko/vi/th`、`fr/pt`、`ru/uk`、`pl`、`ar` 及默认西欧整数复数规则；其中东亚语言为兼容常见简化模板在精确整数 `1` 时亦允许命中 `one`）。复数分支内支持 `#`、`\#`、`{{...}}` 以及 ICU 单引号字面转义（`'#'`、`'{'`、`'}'`、`''`）。编译期与运行期均强制校验复数分支选择器（仅允许 `zero`/`one`/`two`/`few`/`many`/`other` 或 `=<数字>`，且禁止重复选择器）以及必选 `other` 分支。
+默认 `DefaultTextFormatter` 与源生成器共享同一套模板解析器（带内置有界 AST 缓存），支持标准索引格式（对齐分量严格遵循 .NET 规则，仅支持可选负号 `-`）与轻量 CLDR 复数子集（内置 `zh/ja/ko/vi/th`、`fr/pt`、`ru/uk`、`pl`、`ar` 及默认西欧整数复数规则；其中东亚语言为兼容常见简化模板在精确整数 `1` 时亦允许命中 `one`）。精确匹配选择器（`=<数字>`）与整数复数分类均采用严格数值相等（区分整型/`decimal` 与有限浮点，非整数小数与超安全范围浮点均归入 `other`，不使用容差近似）。复数分支内支持 `#`、`\#`、`{{...}}` 以及 ICU 单引号字面转义（`'#'`、`'{'`、`'}'`、`''`）。编译期与运行期均强制校验复数分支选择器（仅允许 `zero`/`one`/`two`/`few`/`many`/`other` 或 `=<数字>`，且禁止重复选择器）以及必选 `other` 分支。
 
 > **多模块语言文件目录建议**：当项目包含多个独立 `[LocalizationClass]` 且启用 `ValidateSiblingFiles = true` 时，建议为每个模块单独划分目录（如 `Lang/ModuleA/*.json`、`Lang/ModuleB/*.json`），避免同目录内其他模块主文件被识别为附属语言文件。
 
@@ -128,17 +128,17 @@ using var scopedLang = AppLang.Create(customManager);
 | `HkwLocalizationKeyEnumName` | `{ClassName}Key` | 零代码模式生成的强类型 Key 枚举名 |
 | `HkwLocalizationValidateSiblings` | `true` | 设为 `false` 时关闭同目录附属语言文件的编译期一致性校验 |
 
-## 编译期诊断码 (`HKWLOC001~010`)
+## 编译期诊断码 (`HKWLOC0001~0010`)
 
 | 诊断码 | 级别 | 说明 |
 | --- | --- | --- |
-| `HKWLOC001` | Error | 本地化 JSON 语法或结构无效（如非字符串叶子、空键、重复键、未闭合注释） |
-| `HKWLOC002` | Error | 展平键产生重复的 C# 标识符、与代理类/键枚举保留名称冲突或与 `Format_*` 方法名碰撞 |
-| `HKWLOC003` | Error | 附属语言占位符与主语言不一致 |
-| `HKWLOC004` | Warning | 附属语言缺失主语言中定义的键 |
-| `HKWLOC005` | Warning | 附属语言包含主语言中不存在的孤儿键 |
-| `HKWLOC006` | Warning | 未在 `AdditionalFiles` 中找到指定的主语言 JSON 文件 |
-| `HKWLOC007` | Error | `[LocalizationClass]` 标记目标非法（必须为顶层非 `file` 非抽象非泛型非静态 `partial class`，且同命名空间 `KeyEnumName` 不可重复） |
-| `HKWLOC008` | Error | 占位符索引非法或超过上限 (`[0, 31]`)，或模板大括号/对齐/复数块/重复选择器语法无效 |
-| `HKWLOC009` | Warning | 主语言 `SourceFile` 匹配到多个 `AdditionalFiles` 存在歧义 |
-| `HKWLOC010` | Warning | 占位符索引不连续（如仅使用 `{2}` 而跳过了 `{0}`/`{1}`），可能为笔误 |
+| `HKWLOC0001` | Error | 本地化 JSON 语法或结构无效（如非字符串叶子、空键、重复键、未闭合注释） |
+| `HKWLOC0002` | Error | 展平键产生重复的 C# 标识符、与代理类/键枚举保留名称冲突或与 `Format_*` 方法名碰撞 |
+| `HKWLOC0003` | Error | 附属语言占位符与主语言不一致 |
+| `HKWLOC0004` | Warning | 附属语言缺失主语言中定义的键 |
+| `HKWLOC0005` | Warning | 附属语言包含主语言中不存在的孤儿键 |
+| `HKWLOC0006` | Warning | 未在 `AdditionalFiles` 中找到指定的主语言 JSON 文件 |
+| `HKWLOC0007` | Error | `[LocalizationClass]` 标记目标非法（必须为顶层非 `file` 非抽象非泛型非静态 `partial class`，且同命名空间 `KeyEnumName` 不可重复） |
+| `HKWLOC0008` | Error | 占位符索引非法或超过上限 (`[0, 31]`)，或模板大括号/对齐/复数块/重复选择器语法无效 |
+| `HKWLOC0009` | Warning | 主语言 `SourceFile` 匹配到多个 `AdditionalFiles` 存在歧义 |
+| `HKWLOC0010` | Warning | 占位符索引不连续（如仅使用 `{2}` 而跳过了 `{0}`/`{1}`），可能为笔误 |

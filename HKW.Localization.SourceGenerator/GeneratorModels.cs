@@ -79,6 +79,7 @@ internal sealed class LocalizationTarget : IEquatable<LocalizationTarget>
     public string KeyEnumName { get; }
     public bool ValidateSiblingFiles { get; }
     public bool SupportsNullableAnnotations { get; }
+    public bool SupportsModuleInitializer { get; }
     public string? InvalidReason { get; }
 
     public LocalizationTarget(
@@ -90,6 +91,7 @@ internal sealed class LocalizationTarget : IEquatable<LocalizationTarget>
         string keyEnumName,
         bool validateSiblingFiles,
         bool supportsNullableAnnotations,
+        bool supportsModuleInitializer,
         string? invalidReason
     )
     {
@@ -101,6 +103,7 @@ internal sealed class LocalizationTarget : IEquatable<LocalizationTarget>
         KeyEnumName = keyEnumName;
         ValidateSiblingFiles = validateSiblingFiles;
         SupportsNullableAnnotations = supportsNullableAnnotations;
+        SupportsModuleInitializer = supportsModuleInitializer;
         InvalidReason = invalidReason;
     }
 
@@ -119,6 +122,7 @@ internal sealed class LocalizationTarget : IEquatable<LocalizationTarget>
             && string.Equals(KeyEnumName, other.KeyEnumName, StringComparison.Ordinal)
             && ValidateSiblingFiles == other.ValidateSiblingFiles
             && SupportsNullableAnnotations == other.SupportsNullableAnnotations
+            && SupportsModuleInitializer == other.SupportsModuleInitializer
             && string.Equals(InvalidReason, other.InvalidReason, StringComparison.Ordinal);
     }
 
@@ -137,6 +141,7 @@ internal sealed class LocalizationTarget : IEquatable<LocalizationTarget>
                 StringComparer.Ordinal.GetHashCode(KeyEnumName),
                 ValidateSiblingFiles,
                 SupportsNullableAnnotations,
+                SupportsModuleInitializer,
                 InvalidReason is null ? 0 : StringComparer.Ordinal.GetHashCode(InvalidReason)
             )
         );

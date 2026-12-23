@@ -102,11 +102,13 @@ internal sealed class LocalizationSourceWriter
             );
             WriteBlankLine();
 
-            _writer.WriteLine("#if !NET5_0_OR_GREATER");
+            if (_target.SupportsModuleInitializer)
+                _writer.WriteLine("#if !NET5_0_OR_GREATER");
             _writer.WriteLine($"static {_target.ClassName}()");
             using (var staticCtorBlock = WriteBlock())
                 _writer.WriteLine("RegisterKeyMapping();");
-            _writer.WriteLine("#endif");
+            if (_target.SupportsModuleInitializer)
+                _writer.WriteLine("#endif");
             WriteBlankLine();
 
             WriteSummary("绑定到全局默认 LocalizationManager.Default 的单例代理");
@@ -188,9 +190,12 @@ internal sealed class LocalizationSourceWriter
     private void WriteRegistrationMethods()
     {
         WriteSummary("将强类型键枚举注册到零反射 LocalizationKeyRegistry");
-        _writer.WriteLine("#if NET5_0_OR_GREATER");
-        _writer.WriteLine("[global::System.Runtime.CompilerServices.ModuleInitializer]");
-        _writer.WriteLine("#endif");
+        if (_target.SupportsModuleInitializer)
+        {
+            _writer.WriteLine("#if NET5_0_OR_GREATER");
+            _writer.WriteLine("[global::System.Runtime.CompilerServices.ModuleInitializer]");
+            _writer.WriteLine("#endif");
+        }
         _writer.WriteLine("public static void RegisterKeyMapping()");
         using (var _ = WriteBlock())
         {
@@ -364,28 +369,104 @@ internal sealed class LocalizationSourceWriter
         return new BlockScope(_writer);
     }
 
-    private static string EscapeCSharp(string value) =>
-        value
-            .Replace("\\", "\\\\")
-            .Replace("\"", "\\\"")
-            .Replace("\0", "\\0")
-            .Replace("\b", "\\b")
-            .Replace("\f", "\\f")
-            .Replace("\r", "\\r")
-            .Replace("\n", "\\n")
-            .Replace("\t", "\\t")
-            .Replace("\u2028", "\\u2028")
-            .Replace("\u2029", "\\u2029");
+    private static string EscapeCSharp(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return string.Empty;
 
-    private static string EscapeXml(string value) =>
-        value
-            .Replace("&", "&amp;")
-            .Replace("<", "&lt;")
-            .Replace(">", "&gt;")
-            .Replace("\r", " ")
-            .Replace("\n", " ")
-            .Replace("\u2028", " ")
-            .Replace("\u2029", " ");
+        var sb = new System.Text.StringBuilder(value.Length);
+        for (var i = 0; i < value.Length; i++)
+        {
+            var ch = value[i];
+            switch (ch)
+            {
+                case '\\':
+                    sb.Append("\\\\");
+                    break;
+                case '"':
+                    sb.Append("\\\"");
+                    break;
+                case '\0':
+                    sb.Append("\\0");
+                    break;
+                case '\a':
+                    sb.Append("\\a");
+                    break;
+                case '\b':
+                    sb.Append("\\b");
+                    break;
+                case '\f':
+                    sb.Append("\\f");
+                    break;
+                case '\r':
+                    sb.Append("\\r");
+                    break;
+                case '\n':
+                    sb.Append("\\n");
+                    break;
+                case '\t':
+                    sb.Append("\\t");
+                    break;
+                case '\v':
+                    sb.Append("\\v");
+                    break;
+                case '\u0085':
+                    sb.Append("\\u0085");
+                    break;
+                case '\u2028':
+                    sb.Append("\\u2028");
+                    break;
+                case '\u2029':
+                    sb.Append("\\u2029");
+                    break;
+                default:
+                    if (ch < 0x20 || ch == 0x7F)
+                        sb.Append("\\u").Append(((int)ch).ToString("X4"));
+                    else
+                        sb.Append(ch);
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static string EscapeXml(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return string.Empty;
+
+        var sb = new System.Text.StringBuilder(value.Length);
+        for (var i = 0; i < value.Length; i++)
+        {
+            var ch = value[i];
+            switch (ch)
+            {
+                case '&':
+                    sb.Append("&amp;");
+                    break;
+                case '<':
+                    sb.Append("&lt;");
+                    break;
+                case '>':
+                    sb.Append("&gt;");
+                    break;
+                case '\r':
+                case '\n':
+                case '\u0085':
+                case '\u2028':
+                case '\u2029':
+                    sb.Append(' ');
+                    break;
+                default:
+                    // 过滤 XML 1.0 非法控制字符 (保留 \t), 避免破坏文档注释
+                    if (ch < 0x20 && ch != '\t')
+                        break;
+                    sb.Append(ch);
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
 
     private readonly struct BlockScope : IDisposable
     {

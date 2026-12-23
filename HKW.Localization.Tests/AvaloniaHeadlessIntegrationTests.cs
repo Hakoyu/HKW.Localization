@@ -8,6 +8,7 @@ using Avalonia.Media;
 using Avalonia.Threading;
 using HKW.Localization.Avalonia;
 using HKW.Localization.Avalonia.Extensions;
+using HKW.Localization.Providers;
 
 namespace HKW.Localization.Tests;
 
@@ -656,6 +657,85 @@ public sealed class AvaloniaHeadlessIntegrationTests
             LocalizationManager.Default.UnregisterProvider(defaultProvider);
             LocalizationManager.Default.SetCulture(previousCulture, forceReload: true);
         }
+    }
+
+    [TestMethod]
+    public void CrossScopeParentChangeAndReattach_ShouldSyncTextAndRtlDirection()
+    {
+        var manager = new LocalizationManager();
+        AvaloniaLocalizationHost.Initialize(manager);
+
+        var uiProvider = new MemoryLocalizationProvider("UiScope")
+            .AddLanguage(
+                new LanguageMetadata("en", "English"),
+                new Dictionary<string, string> { ["Label"] = "English" }
+            )
+            .AddLanguage(
+                new LanguageMetadata("ar", "العربية", isRightToLeft: true),
+                new Dictionary<string, string> { ["Label"] = "العربية" }
+            );
+        manager.RegisterProvider(uiProvider);
+        manager.SetCulture("custom-rtl");
+
+        TextBlock? textBlock = null;
+        StackPanel? root = null;
+        Window? window = null;
+
+        Dispatcher.UIThread.Invoke(() =>
+        {
+            textBlock = new TextBlock();
+            var tr = new TrExtension("Label") { Scope = "UiScope", Manager = manager };
+            textBlock.Bind(TextBlock.TextProperty, (BindingBase)tr.ProvideValue(null!));
+
+            root = new StackPanel();
+            LocalizationBehavior.SetManager(root, manager);
+            LocalizationBehavior.SetAutoFlowDirection(root, true);
+            root.Children.Add(textBlock);
+
+            window = new Window { Content = root };
+            window.Show();
+        });
+
+        Assert.AreEqual("English", Dispatcher.UIThread.Invoke(() => textBlock!.Text));
+        Assert.AreEqual(
+            FlowDirection.LeftToRight,
+            Dispatcher.UIThread.Invoke(() => root!.FlowDirection)
+        );
+
+        // 另一模块注册 custom-rtl -> ar (isRtl: true) 元数据后, UiScope 文本与视觉树 RTL 均应自动同步
+        var metaProvider = new MemoryLocalizationProvider("MetaScope").AddLanguage(
+            new LanguageMetadata(
+                "custom-rtl",
+                "Custom RTL",
+                isRightToLeft: true,
+                parentCulture: "ar"
+            ),
+            new Dictionary<string, string>()
+        );
+        manager.RegisterProvider(metaProvider, notify: false);
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.AreEqual("العربية", Dispatcher.UIThread.Invoke(() => textBlock!.Text));
+        Assert.AreEqual(
+            FlowDirection.RightToLeft,
+            Dispatcher.UIThread.Invoke(() => root!.FlowDirection)
+        );
+
+        // 脱离视觉树后注销元数据提供方, 再重挂视觉树应同步恢复 LTR 与 English
+        Dispatcher.UIThread.Invoke(() => window!.Content = null);
+        Assert.IsTrue(manager.UnregisterProvider(metaProvider));
+        Dispatcher.UIThread.RunJobs();
+
+        Dispatcher.UIThread.Invoke(() => window!.Content = root);
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.AreEqual("English", Dispatcher.UIThread.Invoke(() => textBlock!.Text));
+        Assert.AreEqual(
+            FlowDirection.LeftToRight,
+            Dispatcher.UIThread.Invoke(() => root!.FlowDirection)
+        );
+
+        Dispatcher.UIThread.Invoke(() => window!.Close());
     }
 
     private sealed class BindingNotificationViewModel : INotifyPropertyChanged

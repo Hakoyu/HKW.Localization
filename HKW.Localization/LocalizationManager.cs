@@ -24,10 +24,12 @@ public sealed class LocalizationManager
     private readonly Lock _stateLock = new();
     private readonly Lock _metadataLock = new();
     private readonly Lock _scopeLifecycleLock = new();
+    private readonly Lock _scopeSynchronizationLock = new();
 #else
     private readonly object _stateLock = new();
     private readonly object _metadataLock = new();
     private readonly object _scopeLifecycleLock = new();
+    private readonly object _scopeSynchronizationLock = new();
 #endif
     private string _currentCultureCode = "en";
     private CultureInfo _currentCultureInfo = TryGetCultureInfo("en");
@@ -151,7 +153,7 @@ public sealed class LocalizationManager
     }
 
     /// <summary>
-    /// 尝试移除已清空数据源的作用域 (适用于插件卸载后释放空闲作用域条目; 移除后同作用域的旧引用将不再参与后续切换)
+    /// 尝试移除已清空数据源的作用域 (适用于插件卸载后释放空闲作用域条目; 移除后同作用域的旧引用将不再参与后续切换, 请勿在仍依赖全局静态 Instance 单例时移除)
     /// </summary>
     /// <param name="scopeName">作用域名称</param>
     /// <returns>若作用域存在且无已注册数据源并成功移除则返回 true, 否则返回 false</returns>
@@ -177,7 +179,7 @@ public sealed class LocalizationManager
     /// 注册自定义数据源并立即刷新对应作用域快照 (重复注册同一实例将自动去重)
     /// </summary>
     /// <param name="provider">要注册的数据源实例</param>
-    /// <param name="notify">刷新快照后是否触发作用域文化变更通知 (默认 true, 与 UnregisterProvider 对称)</param>
+    /// <param name="notify">刷新快照后是否触发当前作用域的文化变更通知 (默认 true, 与 UnregisterProvider 对称; 设为 false 仅抑制当前作用域通知, 当前语言元信息变更或其他作用域回退链变化仍会同步广播)</param>
     public void RegisterProvider(ILocalizationProvider provider, bool notify = true)
     {
         if (provider is null)
@@ -187,11 +189,10 @@ public sealed class LocalizationManager
             errorSource.SetErrorReporter(RaiseError);
 
         LocalizationScope scope;
-        LocalizationScope.SnapshotRebuildResult rebuildResult;
         while (true)
         {
             scope = GetOrCreateInternalScope(scopeName);
-            var addResult = scope.AddProvider(provider, out rebuildResult);
+            var addResult = scope.TryAddProvider(provider);
             if (addResult == LocalizationScope.AddProviderResult.ScopeRemoved)
                 continue;
             if (addResult == LocalizationScope.AddProviderResult.Duplicate)
@@ -199,15 +200,7 @@ public sealed class LocalizationManager
             break;
         }
 
-        var metadataChanged = RefreshCurrentLanguageMetadataWithChangeDetection(out var metadata);
-        if (notify)
-            scope.NotifyAfterSnapshotChange(
-                rebuildResult,
-                notifyManager: metadataChanged,
-                metadata
-            );
-        else if (metadataChanged)
-            NotifyManagerMetadataChanged(metadata);
+        SynchronizeAfterScopeChange(scope, notifyChangedScope: notify);
     }
 
     /// <summary>
@@ -236,7 +229,7 @@ public sealed class LocalizationManager
         if (_scopes.TryGetValue(scopeName, out var scope) is false)
             return false;
 
-        if (scope.RemoveProvider(provider, out var rebuildResult) is false)
+        if (scope.TryRemoveProvider(provider) is false)
             return false;
 
         if (provider is ILocalizationErrorSource errorSource)
@@ -245,8 +238,7 @@ public sealed class LocalizationManager
         if (dispose && provider is IDisposable disposable)
             disposable.Dispose();
 
-        var metadataChanged = RefreshCurrentLanguageMetadataWithChangeDetection(out var metadata);
-        scope.NotifyAfterSnapshotChange(rebuildResult, notifyManager: metadataChanged, metadata);
+        SynchronizeAfterScopeChange(scope, notifyChangedScope: true);
         return true;
     }
 
@@ -343,10 +335,35 @@ public sealed class LocalizationManager
     /// 切换全局语言 ("Auto" 自动根据系统区域语言匹配最接近的已注册语言)
     /// </summary>
     /// <param name="cultureCodeOrAuto">目标文化代码或 "Auto"</param>
-    /// <param name="forceReload">当目标文化与当前文化相同时是否强制重载并广播通知</param>
+    /// <param name="forceReload">当目标文化与当前文化相同时是否强制重载并广播通知; 为 true 时会先失效数据源缓存再解析目标文化</param>
     public string SetCulture(string cultureCodeOrAuto, bool forceReload = false)
     {
-        var resolvedCode = ResolveCultureCode(cultureCodeOrAuto);
+        lock (_scopeSynchronizationLock)
+            return SetCultureCore(cultureCodeOrAuto, forceReload);
+    }
+
+    private string SetCultureCore(string cultureCodeOrAuto, bool forceReload)
+    {
+        if (string.IsNullOrWhiteSpace(cultureCodeOrAuto))
+            throw new ArgumentException(
+                "Culture code cannot be null or whitespace. Pass \"Auto\" to match the system UI culture.",
+                nameof(cultureCodeOrAuto)
+            );
+
+        // 强刷时先批量失效各作用域数据源缓存, 再基于最新元数据图解析目标文化与重建快照
+        var scopes = _scopes.Values.ToArray();
+        if (forceReload)
+        {
+            for (var i = 0; i < scopes.Length; i++)
+                scopes[i].InvalidateProviderCaches();
+        }
+
+        var metadataMap = BuildLanguageMetadataMap();
+        var resolvedCode = ResolveCultureCode(
+            cultureCodeOrAuto,
+            systemCultureOverride: null,
+            prebuiltMetadataMap: metadataMap
+        );
         var cultureInfo = TryGetCultureInfo(resolvedCode);
         string oldCode;
         long managerVersion;
@@ -365,15 +382,8 @@ public sealed class LocalizationManager
             managerVersion = Interlocked.Increment(ref _notificationVersion);
         }
 
-        // 先按需批量失效缓存并仅构建一次语言元信息快照 (O(N*P)), 再重建全部作用域快照
-        var scopes = _scopes.Values.ToArray();
-        if (forceReload)
-        {
-            for (var i = 0; i < scopes.Length; i++)
-                scopes[i].InvalidateProviderCaches();
-        }
-
-        var metadataMap = BuildLanguageMetadataMap();
+        // 若强刷期间新增了作用域, 重新采样以确保新作用域也参与重建
+        scopes = _scopes.Values.ToArray();
         var scopeUpdates = new (
             LocalizationScope Scope,
             LocalizationScope.SnapshotRebuildResult Rebuild,
@@ -435,6 +445,12 @@ public sealed class LocalizationManager
     /// 强制重新加载全部作用域的数据源快照并通知刷新
     /// </summary>
     public void ReloadAllScopes()
+    {
+        lock (_scopeSynchronizationLock)
+            ReloadAllScopesCore();
+    }
+
+    private void ReloadAllScopesCore()
     {
         var scopes = _scopes.Values.ToArray();
         for (var i = 0; i < scopes.Length; i++)
@@ -516,6 +532,12 @@ public sealed class LocalizationManager
     public string ResolveCultureCode(
         string cultureCodeOrAuto,
         CultureInfo? systemCultureOverride = null
+    ) => ResolveCultureCode(cultureCodeOrAuto, systemCultureOverride, prebuiltMetadataMap: null);
+
+    private string ResolveCultureCode(
+        string cultureCodeOrAuto,
+        CultureInfo? systemCultureOverride,
+        IReadOnlyDictionary<string, LanguageMetadata>? prebuiltMetadataMap
     )
     {
         if (string.IsNullOrWhiteSpace(cultureCodeOrAuto))
@@ -524,7 +546,7 @@ public sealed class LocalizationManager
                 nameof(cultureCodeOrAuto)
             );
 
-        var metadataMap = BuildLanguageMetadataMap();
+        var metadataMap = prebuiltMetadataMap ?? BuildLanguageMetadataMap();
         var availableSet = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var lang in metadataMap.Values)
             availableSet[lang.CultureCode] = lang.CultureCode;
@@ -722,31 +744,160 @@ public sealed class LocalizationManager
         }
     }
 
-    internal bool RefreshCurrentLanguageMetadataWithChangeDetection(out LanguageMetadata? metadata)
+    internal void ReloadSingleScope(LocalizationScope scope, bool notify)
+    {
+        SynchronizeAfterScopeChange(scope, notifyChangedScope: notify);
+    }
+
+    private void SynchronizeAfterScopeChange(
+        LocalizationScope changedScope,
+        bool notifyChangedScope
+    )
+    {
+        lock (_scopeSynchronizationLock)
+        {
+            // Provider 注册/注销可在锁外修改集合; 这里串行化元数据图捕获、作用域重建与管理器元数据提交, 防止较早操作晚于较新操作完成并回写旧状态
+            var metadataMap = BuildLanguageMetadataMap();
+            var changedRebuild = changedScope.RebuildSnapshotFromManager(
+                invalidateProviderCache: false,
+                prebuiltMetadataMap: metadataMap
+            );
+
+            var affectedScopes =
+                new List<(
+                    LocalizationScope Scope,
+                    LocalizationScope.SnapshotRebuildResult Rebuild
+                )>();
+            if (notifyChangedScope)
+                affectedScopes.Add((changedScope, changedRebuild));
+
+            var allScopes = _scopes.Values.ToArray();
+            for (var i = 0; i < allScopes.Length; i++)
+            {
+                var peer = allScopes[i];
+                if (ReferenceEquals(peer, changedScope) || peer.IsRemoved)
+                    continue;
+
+                var peerSnap = peer.CurrentSnapshot;
+                var expectedChain = BuildFallbackChain(
+                    peerSnap.CultureCode,
+                    includeDefault: true,
+                    metadataMap: metadataMap
+                );
+                if (AreFallbackChainsEqual(peerSnap.FallbackChain, expectedChain))
+                    continue;
+
+                var peerRebuild = peer.RebuildSnapshotFromManager(
+                    invalidateProviderCache: false,
+                    prebuiltMetadataMap: metadataMap
+                );
+                affectedScopes.Add((peer, peerRebuild));
+            }
+
+            var metadataChanged = RefreshCurrentLanguageMetadataWithChangeDetection(
+                out var metadata,
+                metadataMap
+            );
+
+            if (affectedScopes.Count == 0 && metadataChanged is false)
+                return;
+
+            string managerCode;
+            CultureInfo managerInfo;
+            long managerVersion;
+            if (metadataChanged)
+                (managerCode, managerInfo, managerVersion) = AdvanceNotificationVersion();
+            else
+                (managerCode, managerInfo, managerVersion) = GetCurrentCultureStateWithVersion();
+
+            var resolvedManagerMetadata = metadata
+                ?? CurrentLanguageMetadata
+                ?? FindLanguageMetadata(managerCode, metadataMap);
+            var managerArgs = metadataChanged
+                ? new CultureChangedEventArgs(
+                    managerCode,
+                    managerCode,
+                    managerInfo,
+                    resolvedManagerMetadata
+                )
+                : null;
+
+            var scopeUpdates = new (
+                LocalizationScope Scope,
+                LocalizationScope.SnapshotRebuildResult Rebuild,
+                CultureChangedEventArgs Args
+            )[affectedScopes.Count];
+
+            for (var i = 0; i < affectedScopes.Count; i++)
+            {
+                var (scope, rebuild) = affectedScopes[i];
+                var scopeArgs = string.Equals(
+                    rebuild.CultureCode,
+                    managerCode,
+                    StringComparison.OrdinalIgnoreCase
+                )
+                    ? new CultureChangedEventArgs(
+                        rebuild.CultureCode,
+                        rebuild.CultureCode,
+                        rebuild.CultureInfo,
+                        resolvedManagerMetadata
+                    )
+                    : new CultureChangedEventArgs(
+                        rebuild.CultureCode,
+                        rebuild.CultureCode,
+                        rebuild.CultureInfo,
+                        FindLanguageMetadata(rebuild.CultureCode, metadataMap)
+                    );
+                scopeUpdates[i] = (scope, rebuild, scopeArgs);
+            }
+
+            DispatchNotification(() =>
+            {
+                foreach (var (scope, rebuild, scopeArgs) in scopeUpdates)
+                {
+                    if (scope.IsCurrentNotificationVersion(rebuild.ScopeVersion))
+                        scope.RaiseCultureChanged(scopeArgs);
+                }
+
+                if (
+                    metadataChanged
+                    && managerArgs is not null
+                    && IsCurrentNotificationVersion(managerVersion)
+                )
+                    RaiseManagerCultureChanged(managerArgs);
+            });
+        }
+    }
+
+    private static bool AreFallbackChainsEqual(
+        IReadOnlyList<string> left,
+        IReadOnlyList<string> right
+    )
+    {
+        if (left.Count != right.Count)
+            return false;
+
+        for (var i = 0; i < left.Count; i++)
+        {
+            if (string.Equals(left[i], right[i], StringComparison.OrdinalIgnoreCase) is false)
+                return false;
+        }
+
+        return true;
+    }
+
+    internal bool RefreshCurrentLanguageMetadataWithChangeDetection(
+        out LanguageMetadata? metadata,
+        IReadOnlyDictionary<string, LanguageMetadata>? prebuiltMetadataMap = null
+    )
     {
         lock (_metadataLock)
         {
             var code = CurrentCultureCode;
-            metadata = FindLanguageMetadata(code);
+            metadata = FindLanguageMetadata(code, prebuiltMetadataMap);
             var previous = Interlocked.Exchange(ref _currentLanguageMetadata, metadata);
             return AreMetadataEqual(previous, metadata) is false;
         }
-    }
-
-    internal void NotifyManagerMetadataChanged(LanguageMetadata? metadata)
-    {
-        var (code, info, version) = AdvanceNotificationVersion();
-        var args = new CultureChangedEventArgs(
-            code,
-            code,
-            info,
-            metadata ?? CurrentLanguageMetadata ?? FindLanguageMetadata(code)
-        );
-        DispatchNotification(() =>
-        {
-            if (IsCurrentNotificationVersion(version))
-                RaiseManagerCultureChanged(args);
-        });
     }
 
     private static bool AreMetadataEqual(LanguageMetadata? left, LanguageMetadata? right)

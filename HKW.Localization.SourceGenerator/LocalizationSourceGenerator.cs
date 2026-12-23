@@ -51,6 +51,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         "ToString",
         "Finalize",
         "MemberwiseClone",
+        "value__",
     };
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
@@ -75,16 +76,29 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             .Collect()
             .Select(static (arr, _) => new EquatableArray<LocalizationTargetWithLocation>(arr));
 
-        // 2. 收集 MSBuild 属性约定声明 (可选零代码方式) 以及编译语言版本 (判断是否支持 C# 8+ 可空注解)
-        var supportsNullableAnnotations = context.ParseOptionsProvider.Select(
+        // 2. 收集 MSBuild 属性约定声明 (可选零代码方式) 以及编译语言版本能力 (C# 8+ 可空注解, C# 9+ ModuleInitializer)
+        var languageCapabilities = context.ParseOptionsProvider.Select(
             static (opts, _) =>
-                opts is not CSharpParseOptions csOpts
-                || csOpts.LanguageVersion >= LanguageVersion.CSharp8
+            {
+                if (opts is not CSharpParseOptions csOpts)
+                    return (SupportsNullableAnnotations: true, SupportsModuleInitializer: true);
+                return (
+                    SupportsNullableAnnotations: csOpts.LanguageVersion >= LanguageVersion.CSharp8,
+                    SupportsModuleInitializer: csOpts.LanguageVersion >= LanguageVersion.CSharp9
+                );
+            }
         );
 
         var msbuildSpec = context
-            .AnalyzerConfigOptionsProvider.Combine(supportsNullableAnnotations)
-            .Select(static (pair, _) => ExtractMsBuildTarget(pair.Left, pair.Right));
+            .AnalyzerConfigOptionsProvider.Combine(languageCapabilities)
+            .Select(
+                static (pair, _) =>
+                    ExtractMsBuildTarget(
+                        pair.Left,
+                        pair.Right.SupportsNullableAnnotations,
+                        pair.Right.SupportsModuleInitializer
+                    )
+            );
 
         // 3. 收集并按单文件缓存 JSON 解析结果 (使 CodeGen 与 Diagnostics 共享解析结果, 避免重复解析)
         var parsedJsonFiles = context
@@ -98,29 +112,78 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             .Collect()
             .Select(static (arr, _) => new EquatableArray<ParsedJsonFile>(arr));
 
-        var codeGenCombined = codeGenClassSpecs.Combine(msbuildSpec).Combine(parsedJsonFiles);
-        var diagnosticCombined = diagnosticClassSpecs.Combine(msbuildSpec).Combine(parsedJsonFiles);
+        var declaredUserTypeNames = context
+            .SyntaxProvider.CreateSyntaxProvider(
+                predicate: static (node, _) =>
+                    node is BaseTypeDeclarationSyntax || node is DelegateDeclarationSyntax,
+                transform: static (ctx, _) =>
+                    ctx.SemanticModel.GetDeclaredSymbol(ctx.Node)?.ToDisplayString()
+            )
+            .Where(static name => string.IsNullOrEmpty(name) is false)
+            .Select(static (name, _) => name!)
+            .Collect()
+            .Select(
+                static (names, _) =>
+                    new EquatableArray<string>(names.OrderBy(name => name, StringComparer.Ordinal))
+            );
+
+        var generatedKeyEnumNames = codeGenClassSpecs
+            .Combine(msbuildSpec)
+            .Select(
+                static (pair, _) =>
+                    new EquatableArray<string>(
+                        MergeTargets(pair.Left, pair.Right)
+                            .Select(target =>
+                                GetQualifiedTypeName(target.Namespace, target.KeyEnumName)
+                            )
+                            .Distinct(StringComparer.Ordinal)
+                            .OrderBy(name => name, StringComparer.Ordinal)
+                    )
+            );
+
+        var relevantUserTypeNames = declaredUserTypeNames
+            .Combine(generatedKeyEnumNames)
+            .Select(
+                static (pair, _) =>
+                    new EquatableArray<string>(
+                        pair.Left.Array.Where(pair.Right.Array.Contains)
+                            .OrderBy(name => name, StringComparer.Ordinal)
+                    )
+            );
+
+        var codeGenCombined = codeGenClassSpecs
+            .Combine(msbuildSpec)
+            .Combine(parsedJsonFiles)
+            .Combine(relevantUserTypeNames);
+        var diagnosticCombined = diagnosticClassSpecs
+            .Combine(msbuildSpec)
+            .Combine(parsedJsonFiles)
+            .Combine(relevantUserTypeNames);
 
         context.RegisterSourceOutput(
             codeGenCombined.WithTrackingName("LocalizationCodeGen"),
             static (spc, data) =>
             {
-                var targets = MergeTargets(data.Left.Left, data.Left.Right);
-                var files = data.Right.Array;
-                var usedClasses = new HashSet<string>(StringComparer.Ordinal);
-                var usedKeyEnums = new HashSet<string>(StringComparer.Ordinal);
+                var targets = MergeTargets(data.Left.Left.Left, data.Left.Left.Right);
+                var files = data.Left.Right.Array;
+                var userTypeNames = new HashSet<string>(data.Right.Array, StringComparer.Ordinal);
+                var declaredClassNames = new HashSet<string>(StringComparer.Ordinal);
+                var declaredTypeNames = new HashSet<string>(StringComparer.Ordinal);
+                var reservedClassNames = CollectDeclaredClassNames(targets);
 
                 foreach (var target in targets)
                 {
-                    if (string.IsNullOrEmpty(target.InvalidReason) is false)
-                        continue;
-
-                    var classFullName = GetQualifiedTypeName(target.Namespace, target.ClassName);
-                    if (usedClasses.Add(classFullName) is false)
-                        continue;
-
-                    var enumFullName = GetQualifiedTypeName(target.Namespace, target.KeyEnumName);
-                    if (usedKeyEnums.Add(enumFullName) is false)
+                    if (
+                        TryClaimTargetTypeNames(
+                            target,
+                            userTypeNames,
+                            reservedClassNames,
+                            declaredClassNames,
+                            declaredTypeNames,
+                            out _
+                        )
+                        is false
+                    )
                         continue;
 
                     EmitSourceForTarget(spc, target, files);
@@ -132,14 +195,16 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             diagnosticCombined.WithTrackingName("LocalizationDiagnostics"),
             static (spc, data) =>
             {
-                var targets = MergeTargetsWithLocations(data.Left.Left, data.Left.Right);
-                var files = data.Right.Array;
+                var targets = MergeTargetsWithLocations(data.Left.Left.Left, data.Left.Left.Right);
+                var files = data.Left.Right.Array;
+                var userTypeNames = new HashSet<string>(data.Right.Array, StringComparer.Ordinal);
                 var validatedPrimaryPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var reportedInvalidPrimaryPaths = new HashSet<string>(
                     StringComparer.OrdinalIgnoreCase
                 );
-                var usedClasses = new HashSet<string>(StringComparer.Ordinal);
-                var usedKeyEnums = new HashSet<string>(StringComparer.Ordinal);
+                var declaredClassNames = new HashSet<string>(StringComparer.Ordinal);
+                var declaredTypeNames = new HashSet<string>(StringComparer.Ordinal);
+                var reservedClassNames = CollectDeclaredClassNames(targets.Select(t => t.Target));
 
                 foreach (var targetWithLocation in targets)
                 {
@@ -149,12 +214,77 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
                         files,
                         validatedPrimaryPaths,
                         reportedInvalidPrimaryPaths,
-                        usedClasses,
-                        usedKeyEnums
+                        userTypeNames,
+                        reservedClassNames,
+                        declaredClassNames,
+                        declaredTypeNames
                     );
                 }
             }
         );
+    }
+
+    private static HashSet<string> CollectDeclaredClassNames(
+        IEnumerable<LocalizationTarget> targets
+    )
+    {
+        // 预先登记全部目标的类名, 避免先声明的类生成与其后另一目标类名同名的枚举造成 CS0101
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var target in targets)
+        {
+            if (string.IsNullOrEmpty(target.InvalidReason))
+                set.Add(GetQualifiedTypeName(target.Namespace, target.ClassName));
+        }
+        return set;
+    }
+
+    private static bool TryClaimTargetTypeNames(
+        LocalizationTarget target,
+        HashSet<string> userTypeNames,
+        HashSet<string> reservedClassNames,
+        HashSet<string> declaredClassNames,
+        HashSet<string> declaredTypeNames,
+        out string? conflictReason
+    )
+    {
+        if (string.IsNullOrEmpty(target.InvalidReason) is false)
+        {
+            conflictReason = target.InvalidReason;
+            return false;
+        }
+
+        var classFullName = GetQualifiedTypeName(target.Namespace, target.ClassName);
+        if (declaredClassNames.Contains(classFullName))
+        {
+            conflictReason =
+                $"duplicate [LocalizationClass] declaration on partial class '{classFullName}'";
+            return false;
+        }
+
+        if (declaredTypeNames.Contains(classFullName))
+        {
+            conflictReason =
+                $"class name '{classFullName}' conflicts with a generated key enum from another [LocalizationClass] declaration";
+            return false;
+        }
+
+        var enumFullName = GetQualifiedTypeName(target.Namespace, target.KeyEnumName);
+        if (
+            userTypeNames.Contains(enumFullName)
+            || reservedClassNames.Contains(enumFullName)
+            || declaredTypeNames.Contains(enumFullName)
+        )
+        {
+            conflictReason =
+                $"key enum name '{enumFullName}' conflicts with another [LocalizationClass] declaration";
+            return false;
+        }
+
+        declaredClassNames.Add(classFullName);
+        declaredTypeNames.Add(classFullName);
+        declaredTypeNames.Add(enumFullName);
+        conflictReason = null;
+        return true;
     }
 
     private static string GetQualifiedTypeName(string ns, string typeName) =>
@@ -275,6 +405,9 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         var supportsNullableAnnotations =
             classDecl.SyntaxTree.Options is not CSharpParseOptions csOpts
             || csOpts.LanguageVersion >= LanguageVersion.CSharp8;
+        var supportsModuleInitializer =
+            classDecl.SyntaxTree.Options is not CSharpParseOptions csOptsForInit
+            || csOptsForInit.LanguageVersion >= LanguageVersion.CSharp9;
 
         var target = new LocalizationTarget(
             ns,
@@ -285,6 +418,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             finalKeyEnumName,
             validateSiblings,
             supportsNullableAnnotations,
+            supportsModuleInitializer,
             invalidReason
         );
         return new LocalizationTargetWithLocation(target, location);
@@ -292,7 +426,8 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
 
     private static LocalizationTarget? ExtractMsBuildTarget(
         AnalyzerConfigOptionsProvider provider,
-        bool supportsNullableAnnotations
+        bool supportsNullableAnnotations,
+        bool supportsModuleInitializer
     )
     {
         var global = provider.GlobalOptions;
@@ -329,6 +464,7 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
             finalKeyEnum,
             validate,
             supportsNullableAnnotations,
+            supportsModuleInitializer,
             GetIdentifierValidationError(finalNamespace, finalClass, finalKeyEnum)
         );
     }
@@ -575,49 +711,33 @@ public sealed class LocalizationSourceGenerator : IIncrementalGenerator
         ImmutableArray<ParsedJsonFile> jsonFiles,
         HashSet<string> validatedPrimaryPaths,
         HashSet<string> reportedInvalidPrimaryPaths,
-        HashSet<string> usedClasses,
-        HashSet<string> usedKeyEnums
+        HashSet<string> userTypeNames,
+        HashSet<string> reservedClassNames,
+        HashSet<string> declaredClassNames,
+        HashSet<string> declaredTypeNames
     )
     {
         var target = targetWithLocation.Target;
         var targetLocation = targetWithLocation.Location?.ToLocation() ?? Location.None;
 
-        if (string.IsNullOrEmpty(target.InvalidReason) is false)
+        if (
+            TryClaimTargetTypeNames(
+                target,
+                userTypeNames,
+                reservedClassNames,
+                declaredClassNames,
+                declaredTypeNames,
+                out var conflictReason
+            )
+            is false
+        )
         {
             spc.ReportDiagnostic(
                 Diagnostic.Create(
                     LocalizationDiagnostics.InvalidClassDeclaration,
                     targetLocation,
                     target.ClassName,
-                    target.InvalidReason
-                )
-            );
-            return;
-        }
-
-        var classFullName = GetQualifiedTypeName(target.Namespace, target.ClassName);
-        if (usedClasses.Add(classFullName) is false)
-        {
-            spc.ReportDiagnostic(
-                Diagnostic.Create(
-                    LocalizationDiagnostics.InvalidClassDeclaration,
-                    targetLocation,
-                    target.ClassName,
-                    $"duplicate [LocalizationClass] declaration on partial class '{classFullName}'"
-                )
-            );
-            return;
-        }
-
-        var enumFullName = GetQualifiedTypeName(target.Namespace, target.KeyEnumName);
-        if (usedKeyEnums.Add(enumFullName) is false)
-        {
-            spc.ReportDiagnostic(
-                Diagnostic.Create(
-                    LocalizationDiagnostics.InvalidClassDeclaration,
-                    targetLocation,
-                    target.ClassName,
-                    $"key enum name '{enumFullName}' conflicts with another [LocalizationClass] declaration"
+                    conflictReason
                 )
             );
             return;

@@ -4,7 +4,7 @@ using HKW.Localization.Internal;
 namespace HKW.Localization.Providers;
 
 /// <summary>
-/// 从磁盘目录 (*.json) 加载外部/社区语言包的数据源 (内置内存缓存与尾沿防抖 FileSystemWatcher 实时热重载)
+/// 从磁盘目录 (*.json) 加载外部/社区语言包的数据源 (内置内存缓存, 按文件保留上一版有效译文容错与尾沿防抖 FileSystemWatcher 实时热重载)
 /// </summary>
 public sealed class FileSystemJsonLocalizationProvider
     : IReloadableLocalizationProvider,
@@ -15,6 +15,8 @@ public sealed class FileSystemJsonLocalizationProvider
     private readonly string _directoryPath;
     private readonly Action? _onExternalChanged;
     private readonly int _debounceMilliseconds;
+    internal Func<string, IEnumerable<string>> JsonFileEnumerator { get; set; } =
+        path => Directory.EnumerateFiles(path, "*.json");
 #if NET10_0_OR_GREATER
     private readonly Lock _cacheLock = new();
     private readonly Lock _watcherLock = new();
@@ -23,6 +25,9 @@ public sealed class FileSystemJsonLocalizationProvider
     private readonly object _watcherLock = new();
 #endif
     private Dictionary<string, ParsedLanguagePack>? _cachedPacks;
+    private Dictionary<string, ParsedLanguagePack> _lastGoodByFile = new(
+        StringComparer.OrdinalIgnoreCase
+    );
     private long _cacheGeneration;
     private FileSystemWatcher? _watcher;
     private Timer? _debounceTimer;
@@ -128,15 +133,17 @@ public sealed class FileSystemJsonLocalizationProvider
     private Dictionary<string, ParsedLanguagePack> GetOrLoadPacks()
     {
         long observedGeneration;
+        Dictionary<string, ParsedLanguagePack> previousGoodByFile;
         lock (_cacheLock)
         {
             if (_cachedPacks is not null)
                 return _cachedPacks;
             observedGeneration = _cacheGeneration;
+            previousGoodByFile = _lastGoodByFile;
         }
 
         // 在锁外执行磁盘扫描与读取, 避免文件锁定重试期间长时间阻塞其他读线程
-        var packs = LoadPacksFromDisk();
+        var (packs, nextGoodByFile) = LoadPacksFromDisk(previousGoodByFile);
 
         lock (_cacheLock)
         {
@@ -144,24 +151,63 @@ public sealed class FileSystemJsonLocalizationProvider
                 return _cachedPacks;
 
             if (_cacheGeneration == observedGeneration)
+            {
                 _cachedPacks = packs;
+                _lastGoodByFile = nextGoodByFile;
+            }
 
             return packs;
         }
     }
 
-    private Dictionary<string, ParsedLanguagePack> LoadPacksFromDisk()
+    private (
+        Dictionary<string, ParsedLanguagePack> Packs,
+        Dictionary<string, ParsedLanguagePack> NextGoodByFile
+    ) LoadPacksFromDisk(Dictionary<string, ParsedLanguagePack> previousGoodByFile)
     {
         var packs = new Dictionary<string, ParsedLanguagePack>(StringComparer.OrdinalIgnoreCase);
+        var nextGoodByFile = new Dictionary<string, ParsedLanguagePack>(
+            StringComparer.OrdinalIgnoreCase
+        );
         if (Directory.Exists(_directoryPath) is false)
-            return packs;
+            return (packs, nextGoodByFile);
 
-        var files = Directory
-            .EnumerateFiles(_directoryPath, "*.json")
-            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase);
+        string[] files;
+        try
+        {
+            files = JsonFileEnumerator(_directoryPath)
+                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+        catch (Exception ex)
+        {
+            Volatile
+                .Read(ref _errorReporter)
+                ?.Invoke(
+                    new LocalizationErrorEventArgs(
+                        Scope,
+                        _directoryPath,
+                        $"Failed to enumerate localization files in '{_directoryPath}': {ex.Message}",
+                        ex
+                    )
+                );
+            // 目录扫描失败无法确认文件是否被删除, 此时复用上一版完整快照并保留按文件缓存
+            foreach (
+                var pair in previousGoodByFile.OrderBy(
+                    pair => pair.Key,
+                    StringComparer.OrdinalIgnoreCase
+                )
+            )
+            {
+                nextGoodByFile[pair.Key] = pair.Value;
+                AddPackWithDuplicateWarning(packs, pair.Value, pair.Key);
+            }
+            return (packs, nextGoodByFile);
+        }
 
         foreach (var file in files)
         {
+            var normalizedFile = NormalizeFileKey(file);
             try
             {
                 var content = ReadAllTextWithRetry(file);
@@ -181,19 +227,8 @@ public sealed class FileSystemJsonLocalizationProvider
                                 )
                             )
                 );
-                if (packs.ContainsKey(pack.Metadata.CultureCode))
-                {
-                    Volatile
-                        .Read(ref _errorReporter)
-                        ?.Invoke(
-                            new LocalizationErrorEventArgs(
-                                Scope,
-                                file,
-                                $"Duplicate filesystem localization culture '{pack.Metadata.CultureCode}' from '{file}' overwrote a previous file."
-                            )
-                        );
-                }
-                packs[pack.Metadata.CultureCode] = pack;
+                nextGoodByFile[normalizedFile] = pack;
+                AddPackWithDuplicateWarning(packs, pack, file);
             }
             catch (Exception ex)
             {
@@ -207,10 +242,53 @@ public sealed class FileSystemJsonLocalizationProvider
                             ex
                         )
                     );
+
+                // 文件依然存在但本次读取或解析失败时, 按文件保留上一版有效解析结果避免临时损坏导致译文丢失
+                if (
+                    File.Exists(file)
+                    && previousGoodByFile.TryGetValue(normalizedFile, out var lastGood)
+                )
+                {
+                    nextGoodByFile[normalizedFile] = lastGood;
+                    AddPackWithDuplicateWarning(packs, lastGood, file);
+                }
             }
         }
 
-        return packs;
+        return (packs, nextGoodByFile);
+    }
+
+    private void AddPackWithDuplicateWarning(
+        Dictionary<string, ParsedLanguagePack> packs,
+        ParsedLanguagePack pack,
+        string file
+    )
+    {
+        if (packs.ContainsKey(pack.Metadata.CultureCode))
+        {
+            Volatile
+                .Read(ref _errorReporter)
+                ?.Invoke(
+                    new LocalizationErrorEventArgs(
+                        Scope,
+                        file,
+                        $"Duplicate filesystem localization culture '{pack.Metadata.CultureCode}' from '{file}' overwrote a previous file."
+                    )
+                );
+        }
+        packs[pack.Metadata.CultureCode] = pack;
+    }
+
+    private static string NormalizeFileKey(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch
+        {
+            return path;
+        }
     }
 
     private static string ReadAllTextWithRetry(string path)

@@ -35,12 +35,21 @@ internal sealed class ScopedTextObservable : IObservable<string>
             }
         }
 
-        // 先订阅再推送初始值, 防止订阅与推送之间发生并发文化切换导致漏推送; Dispose 无锁设置标志以消除 AB-BA 死锁
+        // 先订阅再推送初始值, 防止订阅与推送之间发生并发文化切换导致漏推送; 若首值求值或 OnNext 抛错则立即撤销订阅
         lock (gate)
         {
             _scope.CultureChanged += Handler;
-            if (Volatile.Read(ref disposed) == 0)
-                observer.OnNext(_valueFactory());
+            try
+            {
+                if (Volatile.Read(ref disposed) == 0)
+                    observer.OnNext(_valueFactory());
+            }
+            catch
+            {
+                Interlocked.Exchange(ref disposed, 1);
+                _scope.CultureChanged -= Handler;
+                throw;
+            }
         }
 
         return new Unsubscriber(_scope, Handler, () => Interlocked.Exchange(ref disposed, 1));
@@ -51,6 +60,7 @@ internal sealed class ScopedTextObservable : IObservable<string>
         private LocalizationScope? _scope;
         private EventHandler<CultureChangedEventArgs>? _handler;
         private Action? _onDispose;
+        private int _disposed;
 
         public Unsubscriber(
             LocalizationScope scope,
@@ -65,9 +75,16 @@ internal sealed class ScopedTextObservable : IObservable<string>
 
         public void Dispose()
         {
-            var scope = Interlocked.Exchange(ref _scope, null);
-            var handler = Interlocked.Exchange(ref _handler, null);
-            var onDispose = Interlocked.Exchange(ref _onDispose, null);
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            var onDispose = _onDispose;
+            var scope = _scope;
+            var handler = _handler;
+            _onDispose = null;
+            _scope = null;
+            _handler = null;
+
             onDispose?.Invoke();
             if (scope is not null && handler is not null)
                 scope.CultureChanged -= handler;

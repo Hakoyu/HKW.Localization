@@ -73,17 +73,83 @@ internal static class LocalizationTemplateParser
     }
 
     /// <summary>
+    /// 复数块精确数值选择器值 (优先十进制精确表示, 超出 decimal 范围时回退有限 double)
+    /// </summary>
+    internal readonly struct PluralExactValue : IEquatable<PluralExactValue>
+    {
+        public bool IsDecimal { get; }
+        public decimal DecimalValue { get; }
+        public double DoubleValue { get; }
+
+        private PluralExactValue(decimal value)
+        {
+            IsDecimal = true;
+            DecimalValue = value == 0m ? 0m : value;
+            DoubleValue = 0;
+        }
+
+        private PluralExactValue(double value)
+        {
+            IsDecimal = false;
+            DecimalValue = 0m;
+            DoubleValue = value == 0d ? 0d : value;
+        }
+
+        public static PluralExactValue FromDecimal(decimal value) => new(value);
+
+        public static PluralExactValue FromDouble(double value) => new(value);
+
+        public bool Equals(PluralExactValue other)
+        {
+            if (IsDecimal && other.IsDecimal)
+                return DecimalValue == other.DecimalValue;
+            if (IsDecimal is false && other.IsDecimal is false)
+                return DoubleValue == other.DoubleValue;
+
+            var dec = IsDecimal ? DecimalValue : other.DecimalValue;
+            var dbl = IsDecimal ? other.DoubleValue : DoubleValue;
+            return EqualsDecimalAndDouble(dec, dbl);
+        }
+
+        public override bool Equals(object? obj) => obj is PluralExactValue other && Equals(other);
+
+        public override int GetHashCode() =>
+            IsDecimal ? DecimalValue.GetHashCode() : DoubleValue.GetHashCode();
+
+        internal static bool EqualsDecimalAndDouble(decimal dec, double dbl)
+        {
+            if (double.IsNaN(dbl) || double.IsInfinity(dbl))
+                return false;
+            if (dbl == 0d)
+                return dec == 0m;
+
+            // 先检查是否在 decimal 可表示范围内; 对于大值/极小值, 直接转换成 decimal 再比对, 并逆转核验避免 double 舍入假相等
+            try
+            {
+                var dblAsDecimal = (decimal)dbl;
+                if (dblAsDecimal != dec)
+                    return false;
+                return (double)dec == dbl;
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
     /// 复数块单个分支节点 (预解析精确数值选择器与分支内部节点列表)
     /// </summary>
     internal sealed class PluralCaseNode
     {
         public string Selector { get; }
-        public double? ExactValue { get; }
+        public PluralExactValue? ExactValue { get; }
         public IReadOnlyList<TemplateNode> BodyNodes { get; }
 
         public PluralCaseNode(
             string selector,
-            double? exactValue,
+            PluralExactValue? exactValue,
             IReadOnlyList<TemplateNode> bodyNodes
         )
         {
@@ -489,7 +555,7 @@ internal static class LocalizationTemplateParser
         var pos = comma2 + 1;
         var cases = new List<PluralCaseNode>();
         var seenCategories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var seenExactValues = new List<double>();
+        var seenExactValues = new List<PluralExactValue>();
         var hasOtherCase = false;
 
         while (pos < text.Length)
@@ -540,7 +606,7 @@ internal static class LocalizationTemplateParser
                 var value = exactValue.Value;
                 foreach (var existing in seenExactValues)
                 {
-                    if (Math.Abs(existing - value) < 1e-9)
+                    if (existing.Equals(value))
                     {
                         error = $"Duplicate plural selector '{selector}'.";
                         return false;
@@ -586,7 +652,7 @@ internal static class LocalizationTemplateParser
         return false;
     }
 
-    private static bool TryValidatePluralSelector(string selector, out double? exactValue)
+    private static bool TryValidatePluralSelector(string selector, out PluralExactValue? exactValue)
     {
         exactValue = null;
         if (
@@ -603,18 +669,44 @@ internal static class LocalizationTemplateParser
 
         if (selector.Length > 1 && selector[0] == '=')
         {
+            var numericToken = selector.Substring(1);
+            var mantissa = numericToken;
+            var exponentIndex = mantissa.IndexOfAny(['e', 'E']);
+            if (exponentIndex >= 0)
+                mantissa = mantissa.Substring(0, exponentIndex);
+            var hasNonZeroSignificand = mantissa.Any(ch => ch is >= '1' and <= '9');
+
             if (
-                double.TryParse(
-                    selector.Substring(1),
+                decimal.TryParse(
+                    numericToken,
                     NumberStyles.Float,
                     CultureInfo.InvariantCulture,
-                    out var parsed
+                    out var decParsed
                 )
-                && double.IsNaN(parsed) is false
-                && double.IsInfinity(parsed) is false
             )
             {
-                exactValue = parsed;
+                if (decParsed == 0m && hasNonZeroSignificand)
+                    return false;
+
+                exactValue = PluralExactValue.FromDecimal(decParsed);
+                return true;
+            }
+
+            if (
+                double.TryParse(
+                    numericToken,
+                    NumberStyles.Float,
+                    CultureInfo.InvariantCulture,
+                    out var doubleParsed
+                )
+                && double.IsNaN(doubleParsed) is false
+                && double.IsInfinity(doubleParsed) is false
+            )
+            {
+                if (doubleParsed == 0d && hasNonZeroSignificand)
+                    return false;
+
+                exactValue = PluralExactValue.FromDouble(doubleParsed);
                 return true;
             }
         }

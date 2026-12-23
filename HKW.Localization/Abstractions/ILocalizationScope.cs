@@ -74,8 +74,8 @@ public interface ILocalizationScope
     void Reload();
 
     /// <summary>
-    /// 重新加载本作用域的所有数据源快照, 可选择是否广播变更通知
+    /// 重新加载本作用域的所有数据源快照, 可选择是否广播当前作用域的变更通知
     /// </summary>
-    /// <param name="notify">重载快照后是否触发作用域变更通知</param>
+    /// <param name="notify">重载快照后是否触发当前作用域的文化变更通知 (设为 false 时若当前语言元信息或关联作用域回退链发生变化, 仍会同步通知管理器或受波及作用域)</param>
     void Reload(bool notify);
 }

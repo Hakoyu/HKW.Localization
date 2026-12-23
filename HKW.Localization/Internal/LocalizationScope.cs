@@ -20,11 +20,33 @@ internal sealed class LocalizationScope : ILocalizationScope
     private readonly object _providerLock = new();
     private readonly object _snapshotLock = new();
 #endif
-    private IReadOnlyDictionary<string, string> _snapshot;
-    private string _cultureCode;
-    private CultureInfo _cultureInfo;
+    private ScopeSnapshot _snapshot;
     private long _notificationVersion;
     private bool _isRemoved;
+
+    internal sealed class ScopeSnapshot
+    {
+        public string CultureCode { get; }
+        public CultureInfo CultureInfo { get; }
+        public IReadOnlyDictionary<string, string> Entries { get; }
+        public IReadOnlyList<string> FallbackChain { get; }
+        public long Version { get; }
+
+        public ScopeSnapshot(
+            string cultureCode,
+            CultureInfo cultureInfo,
+            IReadOnlyDictionary<string, string> entries,
+            IReadOnlyList<string> fallbackChain,
+            long version
+        )
+        {
+            CultureCode = cultureCode;
+            CultureInfo = cultureInfo;
+            Entries = entries;
+            FallbackChain = fallbackChain;
+            Version = version;
+        }
+    }
 
     public enum AddProviderResult
     {
@@ -34,8 +56,9 @@ internal sealed class LocalizationScope : ILocalizationScope
     }
 
     public string ScopeName { get; }
-    public string CurrentCultureCode => Volatile.Read(ref _cultureCode);
-    public CultureInfo CurrentCultureInfo => Volatile.Read(ref _cultureInfo);
+    public string CurrentCultureCode => Volatile.Read(ref _snapshot).CultureCode;
+    public CultureInfo CurrentCultureInfo => Volatile.Read(ref _snapshot).CultureInfo;
+    internal ScopeSnapshot CurrentSnapshot => Volatile.Read(ref _snapshot);
     public event EventHandler<CultureChangedEventArgs>? CultureChanged;
 
     public LocalizationScope(
@@ -47,9 +70,13 @@ internal sealed class LocalizationScope : ILocalizationScope
     {
         _manager = manager;
         ScopeName = scopeName;
-        _cultureCode = initialCultureCode;
-        _cultureInfo = initialCultureInfo;
-        _snapshot = new Dictionary<string, string>(StringComparer.Ordinal);
+        _snapshot = new ScopeSnapshot(
+            initialCultureCode,
+            initialCultureInfo,
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            Array.Empty<string>(),
+            version: 0
+        );
     }
 
     public bool HasProviders
@@ -102,49 +129,26 @@ internal sealed class LocalizationScope : ILocalizationScope
         }
     }
 
-    public AddProviderResult AddProvider(
-        ILocalizationProvider provider,
-        out SnapshotRebuildResult rebuildResult
-    )
+    public AddProviderResult TryAddProvider(ILocalizationProvider provider)
     {
         lock (_providerLock)
         {
             if (_isRemoved)
-            {
-                rebuildResult = default;
                 return AddProviderResult.ScopeRemoved;
-            }
 
             if (_providers.Contains(provider))
-            {
-                rebuildResult = default;
                 return AddProviderResult.Duplicate;
-            }
 
             _providers.Add(provider);
             _providers.Sort((a, b) => a.Priority.CompareTo(b.Priority));
+            return AddProviderResult.Added;
         }
-        rebuildResult = RebuildSnapshotFromManager(invalidateProviderCache: false);
-        return AddProviderResult.Added;
     }
 
-    public bool RemoveProvider(
-        ILocalizationProvider provider,
-        out SnapshotRebuildResult rebuildResult
-    )
+    public bool TryRemoveProvider(ILocalizationProvider provider)
     {
-        bool removed;
         lock (_providerLock)
-        {
-            removed = _providers.Remove(provider);
-        }
-        if (removed)
-        {
-            rebuildResult = RebuildSnapshotFromManager(invalidateProviderCache: false);
-            return true;
-        }
-        rebuildResult = default;
-        return false;
+            return _providers.Remove(provider);
     }
 
     public void InvalidateProviderCaches()
@@ -209,11 +213,11 @@ internal sealed class LocalizationScope : ILocalizationScope
                 includeDefault: true,
                 metadataMap: prebuiltMetadataMap
             );
-            fallbackChain.Reverse();
 
             var merged = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var lang in fallbackChain)
+            for (var i = fallbackChain.Count - 1; i >= 0; i--)
             {
+                var lang = fallbackChain[i];
                 foreach (var provider in snapshotProviders)
                 {
                     var table = provider.LoadTable(lang);
@@ -231,10 +235,15 @@ internal sealed class LocalizationScope : ILocalizationScope
 #else
             IReadOnlyDictionary<string, string> immutable = merged;
 #endif
-            Volatile.Write(ref _cultureCode, cultureCode);
-            Volatile.Write(ref _cultureInfo, cultureInfo);
-            Volatile.Write(ref _snapshot, immutable);
             var scopeVersion = Interlocked.Increment(ref _notificationVersion);
+            var nextSnapshot = new ScopeSnapshot(
+                cultureCode,
+                cultureInfo,
+                immutable,
+                fallbackChain.ToArray(),
+                scopeVersion
+            );
+            Volatile.Write(ref _snapshot, nextSnapshot);
             return new SnapshotRebuildResult(cultureCode, cultureInfo, scopeVersion);
         }
     }
@@ -243,67 +252,11 @@ internal sealed class LocalizationScope : ILocalizationScope
 
     public void Reload(bool notify)
     {
-        var rebuild = RebuildSnapshotFromManager(invalidateProviderCache: true);
-        var metadataChanged = _manager.RefreshCurrentLanguageMetadataWithChangeDetection(
-            out var metadata
-        );
-        if (notify)
-            NotifyAfterSnapshotChange(rebuild, notifyManager: metadataChanged, metadata);
-        else if (metadataChanged)
-            _manager.NotifyManagerMetadataChanged(metadata);
+        InvalidateProviderCaches();
+        _manager.ReloadSingleScope(this, notify);
     }
 
     public void ReloadAndNotify() => Reload(notify: true);
-
-    public void NotifyAfterSnapshotChange(
-        SnapshotRebuildResult rebuild,
-        bool notifyManager = false,
-        LanguageMetadata? metadata = null
-    )
-    {
-        string managerCode;
-        CultureInfo managerInfo;
-        long managerVersion;
-        if (notifyManager)
-            (managerCode, managerInfo, managerVersion) = _manager.AdvanceNotificationVersion();
-        else
-            (managerCode, managerInfo, managerVersion) =
-                _manager.GetCurrentCultureStateWithVersion();
-
-        var scopeArgs = new CultureChangedEventArgs(
-            rebuild.CultureCode,
-            rebuild.CultureCode,
-            rebuild.CultureInfo,
-            string.Equals(rebuild.CultureCode, managerCode, StringComparison.OrdinalIgnoreCase)
-                ? metadata
-                    ?? _manager.CurrentLanguageMetadata
-                    ?? _manager.FindLanguageMetadata(rebuild.CultureCode)
-                : _manager.FindLanguageMetadata(rebuild.CultureCode)
-        );
-        var managerArgs = notifyManager
-            ? new CultureChangedEventArgs(
-                managerCode,
-                managerCode,
-                managerInfo,
-                metadata
-                    ?? _manager.CurrentLanguageMetadata
-                    ?? _manager.FindLanguageMetadata(managerCode)
-            )
-            : null;
-
-        _manager.DispatchNotification(() =>
-        {
-            if (IsCurrentNotificationVersion(rebuild.ScopeVersion))
-                RaiseCultureChanged(scopeArgs);
-
-            if (
-                notifyManager
-                && managerArgs is not null
-                && _manager.IsCurrentNotificationVersion(managerVersion)
-            )
-                _manager.RaiseManagerCultureChanged(managerArgs);
-        });
-    }
 
     public void RaiseCultureChanged(CultureChangedEventArgs args)
     {
@@ -315,13 +268,13 @@ internal sealed class LocalizationScope : ILocalizationScope
     public IReadOnlyCollection<string> GetAllKeys()
     {
         var snap = Volatile.Read(ref _snapshot);
-        return snap.Keys.ToArray();
+        return snap.Entries.Keys.ToArray();
     }
 
     public bool TryGet(string key, out string value)
     {
         var snap = Volatile.Read(ref _snapshot);
-        if (snap.TryGetValue(key, out var found))
+        if (snap.Entries.TryGetValue(key, out var found))
         {
             value = found;
             return true;
@@ -332,28 +285,45 @@ internal sealed class LocalizationScope : ILocalizationScope
 
     public string Get(string key, string fallback)
     {
-        if (TryGet(key, out var found))
+        var snap = Volatile.Read(ref _snapshot);
+        if (snap.Entries.TryGetValue(key, out var found))
             return found;
 
-        _manager.RaiseMissingKey(ScopeName, CurrentCultureCode, key, fallback);
+        _manager.RaiseMissingKey(ScopeName, snap.CultureCode, key, fallback);
         return fallback;
     }
 
     public string Format(string key, string fallback, params object?[] args)
     {
-        var template = Get(key, fallback);
-        return FormatInternal(key, template, args);
+        var snap = Volatile.Read(ref _snapshot);
+        string template;
+        if (snap.Entries.TryGetValue(key, out var found))
+        {
+            template = found;
+        }
+        else
+        {
+            _manager.RaiseMissingKey(ScopeName, snap.CultureCode, key, fallback);
+            template = fallback;
+        }
+
+        return FormatInternal(key, template, snap.CultureInfo, args);
     }
 
     public string FormatTemplate(string template, params object?[] args)
     {
-        return FormatInternal(template, template, args);
+        var snap = Volatile.Read(ref _snapshot);
+        return FormatInternal(template, template, snap.CultureInfo, args);
     }
 
-    private string FormatInternal(string source, string template, object?[] args)
+    private string FormatInternal(
+        string source,
+        string template,
+        CultureInfo culture,
+        object?[] args
+    )
     {
         var formatter = _manager.Formatter;
-        var culture = CurrentCultureInfo;
         if (formatter is DefaultTextFormatter defaultFormatter)
         {
             if (

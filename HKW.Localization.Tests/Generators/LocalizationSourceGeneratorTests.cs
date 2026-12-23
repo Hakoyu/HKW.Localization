@@ -53,19 +53,19 @@ public class LocalizationSourceGeneratorTests
 
         var diagMap = result.Diagnostics.ToDictionary(d => d.Id, d => d);
         Assert.IsTrue(
-            diagMap.ContainsKey("HKWLOC003"),
-            "Expected placeholder mismatch diagnostic HKWLOC003."
+            diagMap.ContainsKey("HKWLOC0003"),
+            "Expected placeholder mismatch diagnostic HKWLOC0003."
         );
         Assert.IsTrue(
-            diagMap.ContainsKey("HKWLOC004"),
-            "Expected missing key diagnostic HKWLOC004."
+            diagMap.ContainsKey("HKWLOC0004"),
+            "Expected missing key diagnostic HKWLOC0004."
         );
         Assert.IsTrue(
-            diagMap.ContainsKey("HKWLOC005"),
-            "Expected orphan key diagnostic HKWLOC005."
+            diagMap.ContainsKey("HKWLOC0005"),
+            "Expected orphan key diagnostic HKWLOC0005."
         );
-        Assert.AreNotEqual(Location.None, diagMap["HKWLOC003"].Location);
-        Assert.AreNotEqual(Location.None, diagMap["HKWLOC005"].Location);
+        Assert.AreNotEqual(Location.None, diagMap["HKWLOC0003"].Location);
+        Assert.AreNotEqual(Location.None, diagMap["HKWLOC0005"].Location);
         Assert.HasCount(1, result.GeneratedTrees);
 
         var generatedText = result.GeneratedTrees[0].GetText().ToString();
@@ -81,7 +81,7 @@ public class LocalizationSourceGeneratorTests
     }
 
     [TestMethod]
-    public void Generator_WhenJsonIsInvalidOrHasDuplicateKeyOrUnterminatedComment_ShouldReportHkwLoc001()
+    public void Generator_WhenJsonIsInvalidOrHasDuplicateKeyOrUnterminatedComment_ShouldReportHkwLoc0001()
     {
         const string sourceCode = """
             using HKW.Localization;
@@ -105,16 +105,16 @@ public class LocalizationSourceGeneratorTests
                 [new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", json)]
             );
 
-            var diag = result.Diagnostics.FirstOrDefault(d => d.Id == "HKWLOC001");
-            Assert.IsNotNull(diag, $"Expected HKWLOC001 for JSON: {json}");
+            var diag = result.Diagnostics.FirstOrDefault(d => d.Id == "HKWLOC0001");
+            Assert.IsNotNull(diag, $"Expected HKWLOC0001 for JSON: {json}");
             Assert.AreNotEqual(Location.None, diag.Location);
         }
     }
 
     [TestMethod]
-    public void Generator_ShouldReportHkwLoc002_006_007_008_009()
+    public void Generator_ShouldReportHkwLoc0002_0006_0007_0008_0009()
     {
-        // HKWLOC002 (标识符冲突 + 保留成员名) & HKWLOC008 (超上限占位符)
+        // HKWLOC0002 (标识符冲突 + 保留成员名) & HKWLOC0008 (超上限占位符)
         const string conflictSource = """
             using HKW.Localization;
             namespace Demo;
@@ -135,11 +135,11 @@ public class LocalizationSourceGeneratorTests
         );
         Assert.IsGreaterThanOrEqualTo(
             2,
-            conflictResult.Diagnostics.Count(d => d.Id == "HKWLOC002")
+            conflictResult.Diagnostics.Count(d => d.Id == "HKWLOC0002")
         );
-        Assert.IsTrue(conflictResult.Diagnostics.Any(d => d.Id == "HKWLOC008"));
+        Assert.IsTrue(conflictResult.Diagnostics.Any(d => d.Id == "HKWLOC0008"));
 
-        // HKWLOC006 (主文件缺失)
+        // HKWLOC0006 (主文件缺失)
         const string missingFileSource = """
             using HKW.Localization;
             namespace Demo;
@@ -147,11 +147,11 @@ public class LocalizationSourceGeneratorTests
             public partial class MissingFileLang;
             """;
         var missingResult = RunGenerator(missingFileSource, []);
-        var missingDiag = missingResult.Diagnostics.FirstOrDefault(d => d.Id == "HKWLOC006");
+        var missingDiag = missingResult.Diagnostics.FirstOrDefault(d => d.Id == "HKWLOC0006");
         Assert.IsNotNull(missingDiag);
         Assert.AreNotEqual(Location.None, missingDiag.Location);
 
-        // HKWLOC007 (非 partial / static / 泛型 / 嵌套类)
+        // HKWLOC0007 (非 partial / static / 泛型 / 嵌套类)
         const string invalidClassesSource = """
             using HKW.Localization;
             namespace Demo;
@@ -171,10 +171,10 @@ public class LocalizationSourceGeneratorTests
             invalidClassesSource,
             [new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", """{ "Ok": "确定" }""")]
         );
-        Assert.AreEqual(4, invalidClassesResult.Diagnostics.Count(d => d.Id == "HKWLOC007"));
+        Assert.AreEqual(4, invalidClassesResult.Diagnostics.Count(d => d.Id == "HKWLOC0007"));
         Assert.IsEmpty(invalidClassesResult.GeneratedTrees);
 
-        // HKWLOC007 (abstract partial class)
+        // HKWLOC0007 (abstract partial class)
         const string abstractClassSource = """
             using HKW.Localization;
             namespace Demo;
@@ -185,10 +185,10 @@ public class LocalizationSourceGeneratorTests
             abstractClassSource,
             [new InMemoryAdditionalText(@"C:\fake\Lang\zh-Hans.json", """{ "Ok": "确定" }""")]
         );
-        Assert.AreEqual(1, abstractResult.Diagnostics.Count(d => d.Id == "HKWLOC007"));
+        Assert.AreEqual(1, abstractResult.Diagnostics.Count(d => d.Id == "HKWLOC0007"));
         Assert.IsEmpty(abstractResult.GeneratedTrees);
 
-        // HKWLOC009 (多个同名主文件歧义)
+        // HKWLOC0009 (多个同名主文件歧义)
         const string ambiguousSource = """
             using HKW.Localization;
             namespace Demo;
@@ -202,7 +202,7 @@ public class LocalizationSourceGeneratorTests
                 new InMemoryAdditionalText(@"C:\fake\ModB\zh-Hans.json", """{ "Ok": "确定" }"""),
             ]
         );
-        Assert.IsTrue(ambiguousResult.Diagnostics.Any(d => d.Id == "HKWLOC009"));
+        Assert.IsTrue(ambiguousResult.Diagnostics.Any(d => d.Id == "HKWLOC0009"));
     }
 
     [TestMethod]
@@ -374,7 +374,7 @@ public class LocalizationSourceGeneratorTests
             optionsProvider
         );
 
-        Assert.IsTrue(result.Diagnostics.Any(d => d.Id == "HKWLOC007"));
+        Assert.IsTrue(result.Diagnostics.Any(d => d.Id == "HKWLOC0007"));
         Assert.IsFalse(result.GeneratedTrees.Any());
     }
 
@@ -402,7 +402,7 @@ public class LocalizationSourceGeneratorTests
     }
 
     [TestMethod]
-    public void Generator_ReservedInstanceMethodsAndFormatMethodCollision_ShouldReportHkwLoc002AndCompile()
+    public void Generator_ReservedInstanceMethodsAndFormatMethodCollision_ShouldReportHkwLoc0002AndCompile()
     {
         const string sourceCode = """
             using HKW.Localization;
@@ -435,7 +435,7 @@ public class LocalizationSourceGeneratorTests
             out var genDiagnostics
         );
 
-        Assert.AreEqual(6, genDiagnostics.Count(d => d.Id == "HKWLOC002"));
+        Assert.AreEqual(6, genDiagnostics.Count(d => d.Id == "HKWLOC0002"));
         var compileErrors = outputCompilation
             .GetDiagnostics()
             .Where(d => d.Severity == DiagnosticSeverity.Error)
@@ -447,7 +447,7 @@ public class LocalizationSourceGeneratorTests
     }
 
     [TestMethod]
-    public void Generator_InvalidBracesAndMalformedPluralTemplates_ShouldReportHkwLoc008()
+    public void Generator_InvalidBracesAndMalformedPluralTemplates_ShouldReportHkwLoc0008()
     {
         const string sourceCode = """
             using HKW.Localization;
@@ -473,7 +473,7 @@ public class LocalizationSourceGeneratorTests
             [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
         );
 
-        Assert.AreEqual(6, result.Diagnostics.Count(d => d.Id == "HKWLOC008"));
+        Assert.AreEqual(6, result.Diagnostics.Count(d => d.Id == "HKWLOC0008"));
         var generated = result.GeneratedTrees[0].GetText().ToString();
         Assert.IsTrue(generated.Contains("Format_ValidEscaped(object? arg0)"));
         Assert.IsTrue(generated.Contains("Format_ValidAligned(object? arg0)"));
@@ -603,7 +603,7 @@ public class LocalizationSourceGeneratorTests
     }
 
     [TestMethod]
-    public void Generator_FileLocalClassAndDuplicateKeyEnumName_ShouldReportHkwLoc007AndAvoidCompileErrors()
+    public void Generator_FileLocalClassAndDuplicateKeyEnumName_ShouldReportHkwLoc0007AndAvoidCompileErrors()
     {
         const string sourceCode = """
             using HKW.Localization;
@@ -630,7 +630,7 @@ public class LocalizationSourceGeneratorTests
             out var genDiagnostics
         );
 
-        Assert.AreEqual(2, genDiagnostics.Count(d => d.Id == "HKWLOC007"));
+        Assert.AreEqual(2, genDiagnostics.Count(d => d.Id == "HKWLOC0007"));
         Assert.HasCount(1, driver.GetRunResult().GeneratedTrees);
         var compileErrors = outputCompilation
             .GetDiagnostics()
@@ -664,8 +664,8 @@ public class LocalizationSourceGeneratorTests
             [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
         );
 
-        Assert.AreEqual(1, result.Diagnostics.Count(d => d.Id == "HKWLOC002"));
-        Assert.AreEqual(1, result.Diagnostics.Count(d => d.Id == "HKWLOC008"));
+        Assert.AreEqual(1, result.Diagnostics.Count(d => d.Id == "HKWLOC0002"));
+        Assert.AreEqual(1, result.Diagnostics.Count(d => d.Id == "HKWLOC0008"));
         var generated = result.GeneratedTrees[0].GetText().ToString();
         Assert.IsTrue(
             generated.Contains(
@@ -680,7 +680,7 @@ public class LocalizationSourceGeneratorTests
     }
 
     [TestMethod]
-    public void Generator_MultipleTargetsSharingBrokenPrimaryJson_ShouldReportHkwLoc001Once()
+    public void Generator_MultipleTargetsSharingBrokenPrimaryJson_ShouldReportHkwLoc0001Once()
     {
         const string sourceCode = """
             using HKW.Localization;
@@ -696,7 +696,7 @@ public class LocalizationSourceGeneratorTests
             [new InMemoryAdditionalText(@"C:\fake\Lang\broken.json", """{ "Bad": 123 }""")]
         );
 
-        Assert.AreEqual(1, result.Diagnostics.Count(d => d.Id == "HKWLOC001"));
+        Assert.AreEqual(1, result.Diagnostics.Count(d => d.Id == "HKWLOC0001"));
     }
 
     [TestMethod]
@@ -729,7 +729,7 @@ public class LocalizationSourceGeneratorTests
             out var genDiagnostics
         );
 
-        Assert.AreEqual(4, genDiagnostics.Count(d => d.Id == "HKWLOC002"));
+        Assert.AreEqual(4, genDiagnostics.Count(d => d.Id == "HKWLOC0002"));
         var compileErrors = outputCompilation
             .GetDiagnostics()
             .Where(d => d.Severity == DiagnosticSeverity.Error)
@@ -752,7 +752,7 @@ public class LocalizationSourceGeneratorTests
             duplicatePartialSource,
             [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", """{ "Ok": "OK" }""")]
         );
-        var dupDiag = dupResult.Diagnostics.SingleOrDefault(d => d.Id == "HKWLOC007");
+        var dupDiag = dupResult.Diagnostics.SingleOrDefault(d => d.Id == "HKWLOC0007");
         Assert.IsNotNull(dupDiag);
         StringAssert.Contains(dupDiag.GetMessage(), "duplicate [LocalizationClass] declaration");
         Assert.HasCount(1, dupResult.GeneratedTrees);
@@ -782,7 +782,7 @@ public class LocalizationSourceGeneratorTests
             [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
         );
 
-        Assert.AreEqual(4, result.Diagnostics.Count(d => d.Id == "HKWLOC008"));
+        Assert.AreEqual(4, result.Diagnostics.Count(d => d.Id == "HKWLOC0008"));
         var generated = result.GeneratedTrees[0].GetText().ToString();
         Assert.IsTrue(generated.Contains("Format_NestedEscapedValid(object? arg0, object? arg1)"));
         Assert.IsFalse(generated.Contains("MissingOther"));
@@ -818,9 +818,9 @@ public class LocalizationSourceGeneratorTests
             additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
         );
 
-        Assert.AreEqual(1, run.Diagnostics.Count(d => d.Id == "HKWLOC002"));
-        Assert.AreEqual(3, run.Diagnostics.Count(d => d.Id == "HKWLOC008"));
-        Assert.AreEqual(1, run.Diagnostics.Count(d => d.Id == "HKWLOC010"));
+        Assert.AreEqual(1, run.Diagnostics.Count(d => d.Id == "HKWLOC0002"));
+        Assert.AreEqual(3, run.Diagnostics.Count(d => d.Id == "HKWLOC0008"));
+        Assert.AreEqual(1, run.Diagnostics.Count(d => d.Id == "HKWLOC0010"));
 
         var compileErrors = run
             .OutputCompilation.GetDiagnostics()
@@ -898,7 +898,7 @@ public class LocalizationSourceGeneratorTests
         Assert.IsEmpty(result.Diagnostics);
         Assert.HasCount(1, result.GeneratedTrees);
 
-        // 极端输入 "./" 或 "/" 规范化后为空, 不应误匹配任何 JSON 文件, 应报告 HKWLOC006
+        // 极端输入 "./" 或 "/" 规范化后为空, 不应误匹配任何 JSON 文件, 应报告 HKWLOC0006
         const string degeneratePathSource = """
             using HKW.Localization;
             namespace Demo;
@@ -909,8 +909,231 @@ public class LocalizationSourceGeneratorTests
             degeneratePathSource,
             [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", """{ "Ok": "OK" }""")]
         );
-        Assert.IsTrue(degenerateResult.Diagnostics.Any(d => d.Id == "HKWLOC006"));
+        Assert.IsTrue(degenerateResult.Diagnostics.Any(d => d.Id == "HKWLOC0006"));
         Assert.IsEmpty(degenerateResult.GeneratedTrees);
+    }
+
+    [TestMethod]
+    public void Generator_CSharp73And8WithNet5Symbol_ShouldOmitModuleInitializerAndCompileCleanly()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo
+            {
+                [LocalizationClass(SourceFile = "en.json", Scope = "LangVersionGuard")]
+                public partial class GuardedLang { }
+            }
+            """;
+        const string json = """{ "Ok": "OK" }""";
+
+        foreach (
+            var (langVersion, expectModuleInit) in new[]
+            {
+                (LanguageVersion.CSharp7_3, false),
+                (LanguageVersion.CSharp8, false),
+                (LanguageVersion.CSharp9, true),
+                (LanguageVersion.Latest, true),
+            }
+        )
+        {
+            var parseOptions = new CSharpParseOptions(
+                langVersion,
+                preprocessorSymbols: ["NET5_0_OR_GREATER"]
+            );
+            var run = TestHelper.RunGenerator<LocalizationSourceGenerator>(
+                sources: [sourceCode],
+                additionalReferences: GetLocalizationReferences(),
+                parseOptions: parseOptions,
+                additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+            );
+
+            Assert.IsEmpty(run.Diagnostics, $"Unexpected generator diagnostics for {langVersion}");
+            Assert.HasCount(1, run.RunResult.GeneratedTrees);
+            var generated = run.RunResult.GeneratedTrees[0].GetText().ToString();
+            Assert.AreEqual(
+                expectModuleInit,
+                generated.Contains("[global::System.Runtime.CompilerServices.ModuleInitializer]"),
+                $"ModuleInitializer mismatch for {langVersion}"
+            );
+            if (expectModuleInit is false)
+            {
+                Assert.IsTrue(
+                    generated.Contains("static GuardedLang()"),
+                    $"Static registration fallback missing for {langVersion}"
+                );
+                Assert.IsFalse(
+                    generated.Contains("#if !NET5_0_OR_GREATER"),
+                    $"Static registration fallback is still framework-gated for {langVersion}"
+                );
+            }
+            Assert.IsTrue(generated.Contains("public static void RegisterKeyMapping()"));
+
+            var compileErrors = run
+                .OutputCompilation.GetDiagnostics()
+                .Where(d => d.Severity == DiagnosticSeverity.Error)
+                .ToArray();
+            Assert.IsEmpty(
+                compileErrors,
+                $"{langVersion}: {string.Join(Environment.NewLine, compileErrors.Select(e => e.ToString()))}"
+            );
+        }
+    }
+
+    [TestMethod]
+    public void Generator_NelCharacterAndControlCharsInJson_ShouldEscapeAndPreserveRuntimeFallback()
+    {
+        const string sourceCode = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json", Scope = "Nel\u0085Scope")]
+            public partial class NelLang { }
+            """;
+        const string json = """
+            {
+              "K\u0085Name": "LineA\u0085LineB\u0007End"
+            }
+            """;
+
+        var run = TestHelper.RunGenerator<LocalizationSourceGenerator>(
+            sources: [sourceCode],
+            additionalReferences: GetLocalizationReferences(),
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+        );
+
+        Assert.IsEmpty(run.Diagnostics);
+        Assert.HasCount(1, run.RunResult.GeneratedTrees);
+        var generated = run.RunResult.GeneratedTrees[0].GetText().ToString();
+        Assert.IsTrue(generated.Contains(@"\u0085"));
+        Assert.IsFalse(generated.Contains("\u0007"));
+
+        var compileErrors = run
+            .OutputCompilation.GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.IsEmpty(
+            compileErrors,
+            string.Join(Environment.NewLine, compileErrors.Select(e => e.ToString()))
+        );
+
+        // 验证生成字符串字面量在语义上仍完整保留原始 U+0085 字符
+        Assert.IsTrue(generated.Contains("\"LineA\\u0085LineB"));
+        Assert.IsTrue(generated.Contains("ScopeName = \"Nel\\u0085Scope\""));
+    }
+
+    [TestMethod]
+    public void Generator_CrossClassAndEnumCollision_AndValueReservedEnumMember_ShouldReportDiagnosticsAndCompile()
+    {
+        const string json = """{ "Ok": "OK" }""";
+
+        // 1. 同命名空间内 Lang 的默认枚举 LangKey 与另一声明类 LangKey 冲突 (正向与反向声明顺序均应报 HKWLOC0007 且无 CS0101)
+        const string forwardCollision = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class Lang { }
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class LangKey { }
+            """;
+        const string reverseCollision = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class LangKey { }
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class Lang { }
+            """;
+
+        foreach (var source in new[] { forwardCollision, reverseCollision })
+        {
+            var run = TestHelper.RunGenerator<LocalizationSourceGenerator>(
+                sources: [source],
+                additionalReferences: GetLocalizationReferences(),
+                additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+            );
+            Assert.IsTrue(run.Diagnostics.Any(d => d.Id == "HKWLOC0007"));
+            Assert.HasCount(1, run.RunResult.GeneratedTrees);
+            var compileErrors = run
+                .OutputCompilation.GetDiagnostics()
+                .Where(d => d.Severity == DiagnosticSeverity.Error)
+                .ToArray();
+            Assert.IsEmpty(
+                compileErrors,
+                string.Join(Environment.NewLine, compileErrors.Select(e => e.ToString()))
+            );
+        }
+
+        // 2. 不同命名空间内同名类/枚举合法, 不应误报冲突
+        const string distinctNamespaces = """
+            using HKW.Localization;
+            namespace DemoA
+            {
+                [LocalizationClass(SourceFile = "en.json")]
+                public partial class Lang { }
+            }
+            namespace DemoB
+            {
+                [LocalizationClass(SourceFile = "en.json")]
+                public partial class LangKey { }
+            }
+            """;
+        var distinctRun = TestHelper.RunGenerator<LocalizationSourceGenerator>(
+            sources: [distinctNamespaces],
+            additionalReferences: GetLocalizationReferences(),
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+        );
+        Assert.IsEmpty(distinctRun.Diagnostics);
+        Assert.HasCount(2, distinctRun.RunResult.GeneratedTrees);
+
+        // 普通源码类型也会占用同一命名空间中的类型名, 不得生成同名键枚举
+        const string existingUserType = """
+            using HKW.Localization;
+            namespace Demo;
+            public sealed class ExistingKey { }
+            [LocalizationClass(SourceFile = "en.json", KeyEnumName = "ExistingKey")]
+            public partial class UserTypeConflictLang { }
+            """;
+        var existingUserTypeRun = TestHelper.RunGenerator<LocalizationSourceGenerator>(
+            sources: [existingUserType],
+            additionalReferences: GetLocalizationReferences(),
+            additionalTexts: [new InMemoryAdditionalText(@"C:\fake\Lang\en.json", json)]
+        );
+        Assert.IsTrue(existingUserTypeRun.Diagnostics.Any(d => d.Id == "HKWLOC0007"));
+        Assert.IsEmpty(existingUserTypeRun.RunResult.GeneratedTrees);
+        Assert.IsEmpty(
+            existingUserTypeRun
+                .OutputCompilation.GetDiagnostics()
+                .Where(d => d.Severity == DiagnosticSeverity.Error)
+                .ToArray()
+        );
+
+        // 3. 主文件包含枚举保留成员 "value__" 时应报告 HKWLOC0002 并跳过该键, 避免产生 CS0076
+        const string valueReservedSource = """
+            using HKW.Localization;
+            namespace Demo;
+            [LocalizationClass(SourceFile = "en.json")]
+            public partial class ValueReservedLang { }
+            """;
+        var valueReservedRun = TestHelper.RunGenerator<LocalizationSourceGenerator>(
+            sources: [valueReservedSource],
+            additionalReferences: GetLocalizationReferences(),
+            additionalTexts:
+            [
+                new InMemoryAdditionalText(
+                    @"C:\fake\Lang\en.json",
+                    """{ "value__": "Bad", "ValidKey": "Good" }"""
+                ),
+            ]
+        );
+        Assert.IsTrue(valueReservedRun.Diagnostics.Any(d => d.Id == "HKWLOC0002"));
+        Assert.HasCount(1, valueReservedRun.RunResult.GeneratedTrees);
+        var valueCompileErrors = valueReservedRun
+            .OutputCompilation.GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.IsEmpty(
+            valueCompileErrors,
+            string.Join(Environment.NewLine, valueCompileErrors.Select(e => e.ToString()))
+        );
     }
 
     [TestMethod]

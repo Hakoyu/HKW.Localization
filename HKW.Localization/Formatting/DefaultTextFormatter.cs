@@ -169,21 +169,21 @@ public sealed class DefaultTextFormatter : ITextFormatter
         CultureInfo culture
     )
     {
-        var hasNumber = TryConvertDouble(rawValue, out var num);
+        var hasNumber = TryExtractPluralNumber(rawValue, out var number);
 
-        // 1. 精确数字匹配 (=0, =1, =2), 使用解析阶段预计算的 ExactValue
+        // 1. 精确数字匹配 (=0, =1, =2), 采用严格数学相等而非浮点容差
         if (hasNumber)
         {
             for (var i = 0; i < cases.Count; i++)
             {
                 var item = cases[i];
-                if (item.ExactValue.HasValue && Math.Abs(num - item.ExactValue.Value) < 1e-9)
+                if (item.ExactValue.HasValue && number.EqualsExact(item.ExactValue.Value))
                     return item;
             }
         }
 
         // 2. 基于区域文化的 CLDR 复数分类匹配 (zero / one / two / few / many / other)
-        var category = hasNumber ? ResolvePluralCategory(num, culture) : "other";
+        var category = hasNumber ? ResolvePluralCategory(number, culture) : "other";
         for (var i = 0; i < cases.Count; i++)
         {
             var item = cases[i];
@@ -212,18 +212,17 @@ public sealed class DefaultTextFormatter : ITextFormatter
     }
 
     /// <summary>
-    /// 轻量 CLDR 复数分类解析 (仅对整数值应用语言复数规则, 小数与非有限数值均归入 other)
+    /// 轻量 CLDR 复数分类解析 (仅对精确整数值应用语言复数规则, 小数与非有限数值均归入 other)
     /// </summary>
-    private static string ResolvePluralCategory(double value, CultureInfo culture)
+    private static string ResolvePluralCategory(PluralNumber value, CultureInfo culture)
     {
-        if (double.IsNaN(value) || double.IsInfinity(value))
-            return "other";
-
-        var abs = Math.Abs(value);
-        // 避免超过 long.MaxValue 边界的大浮点数强转为 long 溢出为负数
-        const double maxSafeIntDouble = 9223372036854775808.0;
-        var isInteger = abs < maxSafeIntDouble && Math.Abs(abs - Math.Truncate(abs)) < 1e-9;
-        var intVal = isInteger ? (long)Math.Truncate(abs) : -1;
+        var isInteger = value.TryGetExactIntegerProperties(
+            out var isZero,
+            out var isOne,
+            out var isTwo,
+            out var mod10,
+            out var mod100
+        );
         var lang = culture?.TwoLetterISOLanguageName ?? string.Empty;
 
         // 东亚语言 (中/日/韩/越/泰等) 无语法复数分类, 仅靠精确 =0/=1 或 other
@@ -235,8 +234,8 @@ public sealed class DefaultTextFormatter : ITextFormatter
             || string.Equals(lang, "th", StringComparison.OrdinalIgnoreCase)
         )
         {
-            // 兼顾常见简化模板 (如中文模板中写了 one{1 个文件} 时, 精确值为 1 仍允许命中 one)
-            if (isInteger && intVal == 1)
+            // 兼顾常见简化模板 (如中文模板中写了 one{1 个文件} 时, 精确值为 ±1 仍允许命中 one)
+            if (isInteger && isOne)
                 return "one";
             return "other";
         }
@@ -247,7 +246,7 @@ public sealed class DefaultTextFormatter : ITextFormatter
             || string.Equals(lang, "pt", StringComparison.OrdinalIgnoreCase)
         )
         {
-            if (isInteger && (intVal == 0 || intVal == 1))
+            if (isInteger && (isZero || isOne))
                 return "one";
             return "other";
         }
@@ -260,8 +259,6 @@ public sealed class DefaultTextFormatter : ITextFormatter
         {
             if (isInteger is false)
                 return "other";
-            var mod10 = intVal % 10;
-            var mod100 = intVal % 100;
             if (mod10 == 1 && mod100 != 11)
                 return "one";
             if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14))
@@ -274,10 +271,8 @@ public sealed class DefaultTextFormatter : ITextFormatter
         {
             if (isInteger is false)
                 return "other";
-            if (intVal == 1)
+            if (isOne)
                 return "one";
-            var mod10 = intVal % 10;
-            var mod100 = intVal % 100;
             if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14))
                 return "few";
             return "many";
@@ -288,13 +283,12 @@ public sealed class DefaultTextFormatter : ITextFormatter
         {
             if (isInteger is false)
                 return "other";
-            if (intVal == 0)
+            if (isZero)
                 return "zero";
-            if (intVal == 1)
+            if (isOne)
                 return "one";
-            if (intVal == 2)
+            if (isTwo)
                 return "two";
-            var mod100 = intVal % 100;
             if (mod100 >= 3 && mod100 <= 10)
                 return "few";
             if (mod100 >= 11 && mod100 <= 99)
@@ -302,59 +296,145 @@ public sealed class DefaultTextFormatter : ITextFormatter
             return "other";
         }
 
-        // 默认英语/西欧规则: 整数 1 为 one, 其余 (含 0) 为 other
-        if (isInteger && intVal == 1)
+        // 默认英语/西欧规则: 精确整数 1 为 one, 其余 (含 0 与所有非整数小数) 为 other
+        if (isInteger && isOne)
             return "one";
         return "other";
     }
 
-    private static bool TryConvertDouble(object? value, out double number)
+    private readonly struct PluralNumber
+    {
+        private readonly bool _isDecimal;
+        private readonly decimal _decimalValue;
+        private readonly double _doubleValue;
+
+        private PluralNumber(decimal value)
+        {
+            _isDecimal = true;
+            _decimalValue = value == 0m ? 0m : value;
+            _doubleValue = 0d;
+        }
+
+        private PluralNumber(double value)
+        {
+            _isDecimal = false;
+            _decimalValue = 0m;
+            _doubleValue = value == 0d ? 0d : value;
+        }
+
+        public static PluralNumber FromDecimal(decimal value) => new(value);
+
+        public static PluralNumber FromDouble(double value) => new(value);
+
+        public bool EqualsExact(LocalizationTemplateParser.PluralExactValue target)
+        {
+            if (_isDecimal && target.IsDecimal)
+                return _decimalValue == target.DecimalValue;
+            if (_isDecimal is false && target.IsDecimal is false)
+                return _doubleValue == target.DoubleValue;
+
+            var dec = _isDecimal ? _decimalValue : target.DecimalValue;
+            var dbl = _isDecimal ? target.DoubleValue : _doubleValue;
+            return LocalizationTemplateParser.PluralExactValue.EqualsDecimalAndDouble(dec, dbl);
+        }
+
+        public bool TryGetExactIntegerProperties(
+            out bool isZero,
+            out bool isOne,
+            out bool isTwo,
+            out int mod10,
+            out int mod100
+        )
+        {
+            isZero = false;
+            isOne = false;
+            isTwo = false;
+            mod10 = 0;
+            mod100 = 0;
+
+            if (_isDecimal)
+            {
+                if (decimal.Truncate(_decimalValue) != _decimalValue)
+                    return false;
+
+                var abs = Math.Abs(_decimalValue);
+                isZero = abs == 0m;
+                isOne = abs == 1m;
+                isTwo = abs == 2m;
+                mod10 = (int)(abs % 10m);
+                mod100 = (int)(abs % 100m);
+                return true;
+            }
+
+            if (double.IsNaN(_doubleValue) || double.IsInfinity(_doubleValue))
+                return false;
+
+            if (Math.Truncate(_doubleValue) != _doubleValue)
+                return false;
+
+            var absDouble = Math.Abs(_doubleValue);
+            // 仅在 double 可精确表示连续整数的安全范围内 (<= 2^53) 执行整型复数分类; 超出范围的极大浮点值归入 other
+            const double maxExactSafeIntegerDouble = 9007199254740992.0; // 2^53
+            if (absDouble > maxExactSafeIntegerDouble)
+                return false;
+
+            var intVal = (long)absDouble;
+            isZero = intVal == 0;
+            isOne = intVal == 1;
+            isTwo = intVal == 2;
+            mod10 = (int)(intVal % 10);
+            mod100 = (int)(intVal % 100);
+            return true;
+        }
+    }
+
+    private static bool TryExtractPluralNumber(object? value, out PluralNumber number)
     {
         switch (value)
         {
             case int i:
-                number = i;
+                number = PluralNumber.FromDecimal(i);
                 return true;
             case uint ui:
-                number = ui;
+                number = PluralNumber.FromDecimal(ui);
                 return true;
             case long l:
-                number = l;
+                number = PluralNumber.FromDecimal(l);
                 return true;
             case ulong ul:
-                number = ul;
-                return true;
-            case double d:
-                number = d;
-                return true;
-            case float f:
-                number = f;
+                number = PluralNumber.FromDecimal(ul);
                 return true;
             case decimal m:
-                number = (double)m;
+                number = PluralNumber.FromDecimal(m);
                 return true;
             case short s:
-                number = s;
+                number = PluralNumber.FromDecimal(s);
                 return true;
             case ushort us:
-                number = us;
+                number = PluralNumber.FromDecimal(us);
                 return true;
             case byte b:
-                number = b;
+                number = PluralNumber.FromDecimal(b);
                 return true;
             case sbyte sb:
-                number = sb;
+                number = PluralNumber.FromDecimal(sb);
                 return true;
 #if NET5_0_OR_GREATER
             case nint ni:
-                number = ni;
+                number = PluralNumber.FromDecimal(ni);
                 return true;
             case nuint nui:
-                number = nui;
+                number = PluralNumber.FromDecimal(nui);
                 return true;
 #endif
+            case double d:
+                number = PluralNumber.FromDouble(d);
+                return true;
+            case float f:
+                number = PluralNumber.FromDouble(f);
+                return true;
             default:
-                number = 0;
+                number = default;
                 return false;
         }
     }

@@ -1661,6 +1661,445 @@ public class LocalizationRuntimeTests
         Sample = 0,
     }
 
+    [TestMethod]
+    public void SetCulture_AutoForceReload_ShouldInvalidateCachesBeforeResolving()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocAutoForce_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var originalUiCulture = CultureInfo.CurrentUICulture;
+        try
+        {
+            CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("zh-CN");
+            var manager = new LocalizationManager();
+            using var provider = manager.RegisterDirectory(
+                "AutoForceScope",
+                tempDir,
+                enableHotReload: false
+            );
+            var scope = manager.GetScope("AutoForceScope");
+
+            // 预热缓存 (目录为空, 解析 Auto 只能回退默认语言 en)
+            Assert.AreEqual("en", manager.ResolveCultureCode("Auto"));
+
+            // 新增与系统 UI 文化匹配的语言包后执行强制刷新, 首次调用即应选中 zh-CN
+            File.WriteAllText(
+                Path.Combine(tempDir, "zh-CN.json"),
+                """{ "$meta": { "code": "zh-CN", "nativeName": "简体中文" }, "Greeting": "你好" }"""
+            );
+            var firstSelected = manager.SetCulture("Auto", forceReload: true);
+            Assert.AreEqual("zh-CN", firstSelected);
+            Assert.AreEqual("zh-CN", manager.CurrentCultureCode);
+            Assert.AreEqual("zh-CN", manager.CurrentLanguageMetadata?.CultureCode);
+            Assert.AreEqual("你好", scope.Get("Greeting", "fallback"));
+
+            // 删除语言包后再次强制自动选择, 首次调用即应回退到 en
+            File.Delete(Path.Combine(tempDir, "zh-CN.json"));
+            var afterDelete = manager.SetCulture("Auto", forceReload: true);
+            Assert.AreEqual("en", afterDelete);
+            Assert.AreEqual("fallback", scope.Get("Greeting", "fallback"));
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = originalUiCulture;
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void CrossScopeParentMetadataChange_ShouldRebuildAffectedPeerScopes()
+    {
+        var manager = new LocalizationManager();
+        var providerB = new MemoryLocalizationProvider("ScopeB")
+            .AddLanguage(
+                new LanguageMetadata("en", "English"),
+                new Dictionary<string, string> { ["K"] = "en-text" }
+            )
+            .AddLanguage(
+                new LanguageMetadata("fr", "Français"),
+                new Dictionary<string, string> { ["K"] = "fr-text" }
+            );
+        manager.RegisterProvider(providerB);
+        manager.SetCulture("de");
+
+        var scopeB = manager.GetScope("ScopeB");
+        var scopeBNotifications = 0;
+        scopeB.CultureChanged += (_, _) => scopeBNotifications++;
+        Assert.AreEqual("en-text", scopeB.Get("K", "?"));
+
+        // ScopeA 注册 de -> fr 的显式父链 (即使 notify: false 仅抑制 ScopeA 自身通知, ScopeB 仍应随回退链变化同步刷新)
+        var providerA = new MemoryLocalizationProvider("ScopeA").AddLanguage(
+            new LanguageMetadata("de", "Deutsch", parentCulture: "fr"),
+            new Dictionary<string, string>()
+        );
+        manager.RegisterProvider(providerA, notify: false);
+        Assert.AreEqual("fr-text", scopeB.Get("K", "?"));
+        Assert.AreEqual(1, scopeBNotifications);
+
+        // 仅修改同语言显示名不改变回退链, ScopeB 不应收到多余重建通知
+        var providerC = new MemoryLocalizationProvider("ScopeC", priority: 200).AddLanguage(
+            new LanguageMetadata("de", "Deutsch Renamed", parentCulture: "fr"),
+            new Dictionary<string, string>()
+        );
+        manager.RegisterProvider(providerC, notify: false);
+        Assert.AreEqual("fr-text", scopeB.Get("K", "?"));
+        Assert.AreEqual(1, scopeBNotifications);
+
+        // 通过 Reload 更新父链 (de -> en), ScopeB 应立即同步更新
+        providerC.AddLanguage(
+            new LanguageMetadata("de", "Deutsch Renamed", parentCulture: "en"),
+            new Dictionary<string, string>()
+        );
+        manager.GetScope("ScopeC").Reload(notify: false);
+        Assert.AreEqual("en-text", scopeB.Get("K", "?"));
+        Assert.AreEqual(2, scopeBNotifications);
+
+        // 注销 ScopeC 后回退到 ScopeA 的 de -> fr
+        Assert.IsTrue(manager.UnregisterProvider(providerC));
+        Assert.AreEqual("fr-text", scopeB.Get("K", "?"));
+        Assert.AreEqual(3, scopeBNotifications);
+
+        // 注销 ScopeA 后回退链移除 fr, ScopeB 应恢复 en-text
+        Assert.IsTrue(manager.UnregisterProvider(providerA));
+        Assert.AreEqual("en-text", scopeB.Get("K", "?"));
+        Assert.AreEqual(4, scopeBNotifications);
+    }
+
+    [TestMethod]
+    public async Task ConcurrentProviderRegistrationAndCultureSwitch_ShouldKeepMetadataAligned()
+    {
+        var manager = new LocalizationManager();
+        var providerTasks = Enumerable
+            .Range(0, 80)
+            .Select(index =>
+                Task.Run(() =>
+                {
+                    var provider = new MemoryLocalizationProvider($"RaceScope{index}", 100)
+                        .AddLanguage(
+                            new LanguageMetadata("en-US", $"English {index}"),
+                            new Dictionary<string, string>()
+                        )
+                        .AddLanguage(
+                            new LanguageMetadata("ar-SA", $"Arabic {index}", isRightToLeft: true),
+                            new Dictionary<string, string>()
+                        );
+                    manager.RegisterProvider(provider, notify: false);
+                })
+            )
+            .ToArray();
+
+        var cultureTasks = Enumerable
+            .Range(0, 4)
+            .Select(index =>
+                Task.Run(() =>
+                {
+                    for (var i = 0; i < 250; i++)
+                        manager.SetCulture((i + index) % 2 == 0 ? "en-US" : "ar-SA");
+                })
+            )
+            .ToArray();
+
+        await Task.WhenAll(providerTasks.Concat(cultureTasks));
+
+        Assert.AreEqual(manager.CurrentCultureCode, manager.CurrentLanguageMetadata?.CultureCode);
+        Assert.AreEqual(
+            string.Equals(manager.CurrentCultureCode, "ar-SA", StringComparison.OrdinalIgnoreCase),
+            manager.CurrentLanguageMetadata?.IsRightToLeft
+        );
+    }
+
+    [TestMethod]
+    public async Task ScopedTextObservable_InitialThrowShouldUnsubscribe_AndConcurrentDisposeShouldBeAtomic()
+    {
+        var manager = new LocalizationManager();
+        var scope = manager.GetScope("ObsCleanupScope");
+        var callCount = 0;
+
+        var throwingObserver = new SimpleObserver<string>(_ =>
+        {
+            callCount++;
+            if (callCount == 1)
+                throw new InvalidOperationException("Initial push failed");
+        });
+
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            scope.Observe("Missing", "Fallback").Subscribe(throwingObserver)
+        );
+        Assert.AreEqual(1, callCount);
+
+        // 后续切换文化绝不能再次回调此前订阅失败的观察者
+        manager.SetCulture("fr-FR");
+        Assert.AreEqual(1, callCount);
+
+        // 并发多次 Dispose 退订后绝不应残留回调
+        for (var i = 0; i < 40; i++)
+        {
+            var receivedAfterDispose = 0;
+            var disposedFlag = 0;
+            var sub = scope
+                .Observe("Key", "Fallback")
+                .Subscribe(
+                    new SimpleObserver<string>(_ =>
+                    {
+                        if (Volatile.Read(ref disposedFlag) != 0)
+                            Interlocked.Increment(ref receivedAfterDispose);
+                    })
+                );
+
+            var barrier = new Barrier(4);
+            var disposeTasks = Enumerable
+                .Range(0, 4)
+                .Select(_ =>
+                    Task.Run(() =>
+                    {
+                        barrier.SignalAndWait();
+                        sub.Dispose();
+                    })
+                )
+                .ToArray();
+            await Task.WhenAll(disposeTasks);
+
+            Volatile.Write(ref disposedFlag, 1);
+            manager.SetCulture(i % 2 == 0 ? "de-DE" : "en-US");
+            Assert.AreEqual(0, Volatile.Read(ref receivedAfterDispose));
+        }
+    }
+
+    [TestMethod]
+    public async Task ScopeFormat_ReentrantAndConcurrentCultureSwitches_ShouldKeepTemplateAndCultureAligned()
+    {
+        var manager = new LocalizationManager();
+        manager.RegisterProvider(
+            new MemoryLocalizationProvider("AtomicFormatScope")
+                .AddLanguage(
+                    new LanguageMetadata("en-US", "English"),
+                    new Dictionary<string, string> { ["Amount"] = "EN:{0:N2}" }
+                )
+                .AddLanguage(
+                    new LanguageMetadata("de-DE", "Deutsch"),
+                    new Dictionary<string, string> { ["Amount"] = "DE:{0:N2}" }
+                )
+        );
+        manager.SetCulture("en-US");
+        var scope = manager.GetScope("AtomicFormatScope");
+
+        // 1. 缺键事件内重入切换文化时, 本次 Format 仍应使用入口捕获的 en-US 文化格式化
+        void ReentrantHandler(object? sender, MissingKeyEventArgs e)
+        {
+            manager.SetCulture("de-DE");
+        }
+
+        manager.MissingKeyDetected += ReentrantHandler;
+        try
+        {
+            var reentrantResult = scope.Format("MissingKey", "EN:{0:N2}", 1234.5);
+            Assert.AreEqual("EN:1,234.50", reentrantResult);
+            Assert.AreEqual("de-DE", manager.CurrentCultureCode);
+        }
+        finally
+        {
+            manager.MissingKeyDetected -= ReentrantHandler;
+        }
+
+        // 2. 多线程高频切换与并发 Format 时, 绝不允许出现 EN 模板配 DE 数字格式或反向错配
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+        var writer = Task.Run(() =>
+        {
+            var flip = false;
+            while (cts.IsCancellationRequested is false)
+            {
+                manager.SetCulture(flip ? "en-US" : "de-DE");
+                flip = flip is false;
+            }
+        });
+
+        var readers = Enumerable
+            .Range(0, 4)
+            .Select(_ =>
+                Task.Run(() =>
+                {
+                    while (cts.IsCancellationRequested is false)
+                    {
+                        var formatted = scope.Format("Amount", "fallback", 1234.5);
+                        if (formatted != "EN:1,234.50" && formatted != "DE:1.234,50")
+                            Assert.Fail($"Mismatched template and culture snapshot: '{formatted}'");
+                    }
+                })
+            )
+            .ToArray();
+
+        await Task.WhenAll(readers.Prepend(writer));
+    }
+
+    [TestMethod]
+    public void FileSystemProvider_TransientCorruptJson_ShouldPreserveLastGoodUntilFixedOrDeleted()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"HKWLocLastGood_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var errors = new List<LocalizationErrorEventArgs>();
+        try
+        {
+            var enPath = Path.Combine(tempDir, "en.json");
+            File.WriteAllText(enPath, """{ "Title": "Valid V1" }""");
+
+            var manager = new LocalizationManager();
+            manager.ErrorOccurred += (_, e) => errors.Add(e);
+            using var provider = manager.RegisterDirectory(
+                "LastGoodScope",
+                tempDir,
+                enableHotReload: false
+            );
+            var scope = manager.GetScope("LastGoodScope");
+            Assert.AreEqual("Valid V1", scope.Get("Title", "fallback"));
+
+            // 模拟编辑器保存中间态导致 JSON 损坏: 应上报错误并保留上一版有效译文
+            File.WriteAllText(enPath, "{");
+            scope.Reload();
+            Assert.AreEqual("Valid V1", scope.Get("Title", "fallback"));
+            Assert.IsTrue(errors.Count >= 1);
+
+            // 恢复有效内容后应更新为新译文
+            File.WriteAllText(enPath, """{ "Title": "Valid V2" }""");
+            scope.Reload();
+            Assert.AreEqual("Valid V2", scope.Get("Title", "fallback"));
+
+            // 文件被确认删除后应清除旧缓存并回退默认文本
+            File.Delete(enPath);
+            scope.Reload();
+            Assert.AreEqual("fallback", scope.Get("Title", "fallback"));
+
+            // 首次加载即损坏的新文件不应凭空创建有效包, 目录被移除后亦应安全清空
+            File.WriteAllText(Path.Combine(tempDir, "broken.json"), "{");
+            scope.Reload();
+            Assert.IsEmpty(provider.DiscoverLanguages());
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void FileSystemProvider_EnumerationFailure_ShouldPreserveCompleteLastGoodSnapshot()
+    {
+        var tempDir = Path.Combine(
+            Path.GetTempPath(),
+            $"HKWLocEnumerationFailure_{Guid.NewGuid():N}"
+        );
+        Directory.CreateDirectory(tempDir);
+        var errors = new List<LocalizationErrorEventArgs>();
+        try
+        {
+            var enPath = Path.Combine(tempDir, "en.json");
+            File.WriteAllText(enPath, """{ "Title": "Last Good" }""");
+
+            var manager = new LocalizationManager();
+            manager.ErrorOccurred += (_, e) => errors.Add(e);
+            using var provider = manager.RegisterDirectory(
+                "EnumerationFailureScope",
+                tempDir,
+                enableHotReload: false
+            );
+            var scope = manager.GetScope("EnumerationFailureScope");
+            Assert.AreEqual("Last Good", scope.Get("Title", "fallback"));
+
+            provider.JsonFileEnumerator = _ => throw new IOException("Transient scan failure");
+            scope.Reload();
+
+            Assert.AreEqual("Last Good", scope.Get("Title", "fallback"));
+            Assert.AreEqual("en", provider.DiscoverLanguages().Single().CultureCode);
+            Assert.IsTrue(
+                errors.Any(e =>
+                    e.Message.Contains(
+                        "Failed to enumerate localization files",
+                        StringComparison.Ordinal
+                    )
+                )
+            );
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void DefaultTextFormatter_StrictPluralExactAndIntegerBoundaries_ShouldNotUseEpsilon()
+    {
+        var formatter = DefaultTextFormatter.Instance;
+        var en = CultureInfo.GetCultureInfo("en-US");
+        var ru = CultureInfo.GetCultureInfo("ru-RU");
+        const string template = "{0, plural, =0{exactZero} =1{exactOne} one{one} other{other}}";
+        const string categoryOnly = "{0, plural, one{one} other{other}}";
+        const string ruPlural = "{0, plural, one{one} few{few} many{many} other{other}}";
+
+        // 非零微小小数绝不能误命中 =0 或 one
+        Assert.AreEqual("other", formatter.Format(template, en, [1e-10]));
+        Assert.AreEqual("other", formatter.Format(template, en, [1.0000000001]));
+        Assert.AreEqual("other", formatter.Format(categoryOnly, en, [1.0000000001]));
+        Assert.AreEqual("other", formatter.Format(template, en, [0.0000000001m]));
+        Assert.AreEqual("other", formatter.Format(template, en, [1.0000000001m]));
+
+        // 严格相等的 0 / -0.0 / 1 / 1.0m / 1.0d 正常命中
+        Assert.AreEqual("exactZero", formatter.Format(template, en, [0]));
+        Assert.AreEqual("exactZero", formatter.Format(template, en, [-0.0]));
+        Assert.AreEqual("exactZero", formatter.Format(template, en, [0.0m]));
+        Assert.AreEqual("exactOne", formatter.Format(template, en, [1.0m]));
+        Assert.AreEqual("exactOne", formatter.Format(template, en, [1.0d]));
+        Assert.AreEqual("one", formatter.Format(categoryOnly, en, [1.0m]));
+
+        // 超出 double 2^53 连续精确整数边界的 long / ulong 精确值不应丢失低位精度
+        // 9007199254740993 = 2^53 + 1: 俄语 mod10 = 3 -> few; 精确 =9007199254740993 应只匹配该值
+        const long beyondDoubleInt = 9007199254740993L;
+        const long adjacentLong = 9007199254740992L;
+        Assert.AreEqual("few", formatter.Format(ruPlural, ru, [beyondDoubleInt]));
+        Assert.AreEqual(
+            "hit",
+            formatter.Format(
+                "{0, plural, =9007199254740993{hit} other{other}}",
+                en,
+                [beyondDoubleInt]
+            )
+        );
+        Assert.AreEqual(
+            "other",
+            formatter.Format("{0, plural, =9007199254740993{hit} other{other}}", en, [adjacentLong])
+        );
+
+        // long.MinValue 与 ulong.MaxValue 不应溢出
+        // |long.MinValue| = 9223372036854775808 -> mod10=8 -> many
+        // ulong.MaxValue = 18446744073709551615 -> mod10=5 -> many
+        Assert.AreEqual("many", formatter.Format(ruPlural, ru, [long.MinValue]));
+        Assert.AreEqual("many", formatter.Format(ruPlural, ru, [ulong.MaxValue]));
+    }
+
+    [TestMethod]
+    public void DefaultTextFormatter_NonZeroPluralSelectorUnderflow_ShouldRejectTemplate()
+    {
+        var formatter = DefaultTextFormatter.Instance;
+
+        Assert.IsFalse(
+            formatter.TryFormat(
+                "{0, plural, =1e-400{underflow} other{other}}",
+                CultureInfo.GetCultureInfo("en-US"),
+                [0d],
+                out var formatted,
+                out var error
+            )
+        );
+        Assert.IsNotNull(error);
+        Assert.AreEqual("{0, plural, =1e-400{underflow} other{other}}", formatted);
+        Assert.AreEqual(
+            "zero",
+            formatter.Format(
+                "{0, plural, =0{zero} other{other}}",
+                CultureInfo.InvariantCulture,
+                [0d]
+            )
+        );
+    }
+
     private sealed class PaddedScopeProvider(string scope, string key, string value)
         : ILocalizationProvider
     {
