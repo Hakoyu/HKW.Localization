@@ -1,0 +1,6 @@
+# Custom INI-like embedded language pack for testing EmbeddedLocalizationProvider
+$meta.code = fr-FR
+$meta.nativeName = Français (Embedded)
+$meta.englishName = French
+Common.Save = Enregistrer
+Common.FoundItems = {0} éléments trouvés

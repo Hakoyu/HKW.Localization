@@ -3,26 +3,11 @@ using System.Text.Json;
 namespace HKW.Localization.Internal;
 
 /// <summary>
-/// 嵌套 JSON 语言包解析结果
-/// </summary>
-internal sealed class ParsedLanguagePack
-{
-    public LanguageMetadata Metadata { get; }
-    public Dictionary<string, string> Entries { get; }
-
-    public ParsedLanguagePack(LanguageMetadata metadata, Dictionary<string, string> entries)
-    {
-        Metadata = metadata;
-        Entries = entries;
-    }
-}
-
-/// <summary>
 /// 嵌套 JSON 语言文件解析器 (支持 $meta 元数据与点号自动展平)
 /// </summary>
 internal static class JsonLanguageParser
 {
-    public static ParsedLanguagePack Parse(
+    public static LanguagePack Parse(
         string jsonContent,
         string fallbackCultureCode,
         bool isExternal,
@@ -31,13 +16,18 @@ internal static class JsonLanguageParser
     {
         if (jsonContent is null)
             throw new ArgumentNullException(nameof(jsonContent));
+        if (string.IsNullOrWhiteSpace(fallbackCultureCode))
+            throw new ArgumentException(
+                "Fallback culture code cannot be null or whitespace.",
+                nameof(fallbackCultureCode)
+            );
 
         if (jsonContent.Length > 0 && jsonContent[0] == '\uFEFF')
             jsonContent = jsonContent.Substring(1);
 
         var entries = new Dictionary<string, string>(StringComparer.Ordinal);
-        string code = fallbackCultureCode;
-        string nativeName = fallbackCultureCode;
+        string code = fallbackCultureCode.Trim();
+        string nativeName = code;
         string? englishName = null;
         bool isRtl = false;
         string? parentCulture = null;
@@ -153,7 +143,7 @@ internal static class JsonLanguageParser
             parentCulture,
             isExternal
         );
-        return new ParsedLanguagePack(metadata, entries);
+        return new LanguagePack(metadata, ownedOrdinalEntries: entries);
     }
 
     private static void ValidateMetadataDuplicateKeys(JsonElement element)

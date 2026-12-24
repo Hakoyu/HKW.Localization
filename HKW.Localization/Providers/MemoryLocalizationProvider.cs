@@ -1,3 +1,7 @@
+using System.Text;
+using HKW.Localization.Internal;
+using HKW.Localization.Parsing;
+
 namespace HKW.Localization.Providers;
 
 /// <summary>
@@ -57,10 +61,145 @@ public sealed class MemoryLocalizationProvider : ILocalizationProvider
         {
             var copy = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var kv in entries)
-                copy[kv.Key] = kv.Value;
+            {
+                if (string.IsNullOrEmpty(kv.Key))
+                    throw new ArgumentException(
+                        "Localization entry key cannot be null or empty.",
+                        nameof(entries)
+                    );
+                copy[kv.Key] = kv.Value ?? string.Empty;
+            }
             _tables[metadata.CultureCode] = (metadata, copy);
         }
         return this;
+    }
+
+    /// <summary>
+    /// 添加或更新已解析的 <see cref="LanguagePack"/> 到内存翻译表
+    /// </summary>
+    /// <param name="pack">已解析的语言包实例</param>
+    public MemoryLocalizationProvider AddLanguage(LanguagePack pack)
+    {
+        if (pack is null)
+            throw new ArgumentNullException(nameof(pack));
+
+        return AddLanguage(pack.Metadata, pack.Entries);
+    }
+
+    /// <summary>
+    /// 使用指定 <see cref="ILanguagePackParser"/> 从文本内容解析并导入语言包
+    /// </summary>
+    /// <param name="content">语言包原始文本内容</param>
+    /// <param name="fallbackCultureCode">当内容未显式声明区域代码时使用的回退文化代码</param>
+    /// <param name="parser">可选语言包文本解析器 (默认使用 <see cref="JsonLanguagePackParser.Instance"/>)</param>
+    /// <param name="isExternal">是否标记为外部语言包 (默认 true)</param>
+    /// <param name="metadataWarningReporter">可选的元信息字段非致命告警回调</param>
+    public MemoryLocalizationProvider LoadFromText(
+        string content,
+        string fallbackCultureCode,
+        ILanguagePackParser? parser = null,
+        bool isExternal = true,
+        Action<string>? metadataWarningReporter = null
+    )
+    {
+        if (content is null)
+            throw new ArgumentNullException(nameof(content));
+        if (string.IsNullOrWhiteSpace(fallbackCultureCode))
+            throw new ArgumentException(
+                "Fallback culture code cannot be null or whitespace.",
+                nameof(fallbackCultureCode)
+            );
+
+        var activeParser = parser ?? JsonLanguagePackParser.Instance;
+        var pack = activeParser.Parse(
+            content,
+            fallbackCultureCode.Trim(),
+            isExternal,
+            metadataWarningReporter
+        )
+            ?? throw new InvalidDataException(
+                $"Language pack parser '{activeParser.GetType().Name}' returned null."
+            );
+        return AddLanguage(pack);
+    }
+
+    /// <summary>
+    /// 使用指定 <see cref="ILanguagePackParser"/> 从可读流解析并导入语言包 (不关闭调用方传入的流)
+    /// </summary>
+    /// <param name="stream">可读的语言包数据流</param>
+    /// <param name="fallbackCultureCode">当内容未显式声明区域代码时使用的回退文化代码</param>
+    /// <param name="parser">可选语言包文本解析器 (默认使用 <see cref="JsonLanguagePackParser.Instance"/>)</param>
+    /// <param name="isExternal">是否标记为外部语言包 (默认 true)</param>
+    /// <param name="encoding">可选文本编码 (默认 UTF-8 并自动识别 BOM)</param>
+    /// <param name="metadataWarningReporter">可选的元信息字段非致命告警回调</param>
+    public MemoryLocalizationProvider LoadFromStream(
+        Stream stream,
+        string fallbackCultureCode,
+        ILanguagePackParser? parser = null,
+        bool isExternal = true,
+        Encoding? encoding = null,
+        Action<string>? metadataWarningReporter = null
+    )
+    {
+        if (stream is null)
+            throw new ArgumentNullException(nameof(stream));
+        if (string.IsNullOrWhiteSpace(fallbackCultureCode))
+            throw new ArgumentException(
+                "Fallback culture code cannot be null or whitespace.",
+                nameof(fallbackCultureCode)
+            );
+
+        using var reader = new StreamReader(
+            stream,
+            encoding ?? Encoding.UTF8,
+            detectEncodingFromByteOrderMarks: true,
+            bufferSize: 1024,
+            leaveOpen: true
+        );
+        var content = reader.ReadToEnd();
+        return LoadFromText(
+            content,
+            fallbackCultureCode,
+            parser,
+            isExternal,
+            metadataWarningReporter
+        );
+    }
+
+    /// <summary>
+    /// 使用指定 <see cref="ILanguagePackParser"/> 从磁盘文件一次性读取快照并导入内存翻译表
+    /// </summary>
+    /// <param name="filePath">磁盘语言包文件路径</param>
+    /// <param name="parser">可选语言包文本解析器 (默认使用 <see cref="JsonLanguagePackParser.Instance"/>)</param>
+    /// <param name="isExternal">是否标记为外部语言包 (默认 true)</param>
+    /// <param name="metadataWarningReporter">可选的元信息字段非致命告警回调</param>
+    public MemoryLocalizationProvider LoadFromFile(
+        string filePath,
+        ILanguagePackParser? parser = null,
+        bool isExternal = true,
+        Action<string>? metadataWarningReporter = null
+    )
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+            throw new ArgumentException(
+                "File path cannot be null or whitespace.",
+                nameof(filePath)
+            );
+
+        var activeParser = parser ?? JsonLanguagePackParser.Instance;
+        var extensions = LanguagePackFileHelpers.NormalizeExtensions(activeParser, nameof(parser));
+        var fallbackCode = LanguagePackFileHelpers.ExtractFallbackCultureFromPath(
+            filePath,
+            extensions
+        );
+        var content = LanguagePackFileHelpers.ReadAllTextWithRetry(filePath);
+        return LoadFromText(
+            content,
+            fallbackCode,
+            activeParser,
+            isExternal,
+            metadataWarningReporter
+        );
     }
 
     /// <summary>

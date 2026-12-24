@@ -274,7 +274,37 @@ public sealed class LocalizationManager
     }
 
     /// <summary>
-    /// 便捷注册磁盘外部语言目录 (可选启用 FileSystemWatcher 实时热重载)
+    /// 使用自定义 <see cref="ILanguagePackParser"/> 便捷注册程序集内嵌的语言资源包
+    /// </summary>
+    /// <param name="assembly">包含内嵌资源的程序集</param>
+    /// <param name="scope">作用域名称</param>
+    /// <param name="parser">语言包文本解析器</param>
+    /// <param name="resourcePrefix">可选资源名称过滤片段</param>
+    /// <param name="priority">优先级 (默认 0)</param>
+    public EmbeddedLocalizationProvider RegisterEmbeddedResources(
+        Assembly assembly,
+        string scope,
+        ILanguagePackParser parser,
+        string? resourcePrefix = null,
+        int priority = 0
+    )
+    {
+        if (parser is null)
+            throw new ArgumentNullException(nameof(parser));
+
+        var provider = new EmbeddedLocalizationProvider(
+            assembly,
+            scope,
+            parser,
+            resourcePrefix,
+            priority
+        );
+        RegisterProvider(provider);
+        return provider;
+    }
+
+    /// <summary>
+    /// 便捷注册磁盘外部 JSON 语言目录 (可选启用 FileSystemWatcher 实时热重载)
     /// </summary>
     /// <param name="scope">作用域名称</param>
     /// <param name="directoryPath">外部语言包目录路径</param>
@@ -316,6 +346,110 @@ public sealed class LocalizationManager
                     normalizedScope,
                     directoryPath,
                     $"Hot-reload watcher was not started because directory '{directoryPath}' does not currently exist. Call TryStartWatcher() after creating the directory."
+                )
+            );
+        }
+        return provider;
+    }
+
+    /// <summary>
+    /// 使用自定义 <see cref="ILanguagePackParser"/> 便捷注册磁盘外部语言目录 (可选启用 FileSystemWatcher 实时热重载)
+    /// </summary>
+    /// <param name="scope">作用域名称</param>
+    /// <param name="directoryPath">外部语言包目录路径</param>
+    /// <param name="parser">语言包文本解析器</param>
+    /// <param name="priority">优先级 (默认 100)</param>
+    /// <param name="enableHotReload">是否启用目录变更实时监听</param>
+    public FileSystemLocalizationProvider RegisterDirectory(
+        string scope,
+        string directoryPath,
+        ILanguagePackParser parser,
+        int priority = 100,
+        bool enableHotReload = false
+    )
+    {
+        if (string.IsNullOrWhiteSpace(scope))
+            throw new ArgumentException("Scope cannot be null or whitespace.", nameof(scope));
+        if (parser is null)
+            throw new ArgumentNullException(nameof(parser));
+
+        var normalizedScope = scope.Trim();
+        FileSystemLocalizationProvider? provider = null;
+        provider = new FileSystemLocalizationProvider(
+            directoryPath,
+            normalizedScope,
+            parser,
+            priority,
+            enableHotReload: false,
+            onExternalChanged: () =>
+            {
+                if (
+                    provider is not null
+                    && _scopes.TryGetValue(normalizedScope, out var s)
+                    && s.ContainsProvider(provider)
+                )
+                    s.ReloadAndNotify();
+            }
+        );
+        RegisterProvider(provider);
+        if (enableHotReload && provider.TryStartWatcher() is false)
+        {
+            RaiseError(
+                new LocalizationErrorEventArgs(
+                    normalizedScope,
+                    directoryPath,
+                    $"Hot-reload watcher was not started because directory '{directoryPath}' does not currently exist. Call TryStartWatcher() after creating the directory."
+                )
+            );
+        }
+        return provider;
+    }
+
+    /// <summary>
+    /// 便捷注册单个外部语言包文件 (可选自定义 <see cref="ILanguagePackParser"/> 与单文件实时热重载)
+    /// </summary>
+    /// <param name="scope">作用域名称</param>
+    /// <param name="filePath">外部语言包文件路径</param>
+    /// <param name="priority">优先级 (默认 100)</param>
+    /// <param name="parser">可选语言包文本解析器 (默认使用 JSON 解析器)</param>
+    /// <param name="enableHotReload">是否启用该文件的变更实时监听</param>
+    public FileLocalizationProvider RegisterFile(
+        string scope,
+        string filePath,
+        int priority = 100,
+        ILanguagePackParser? parser = null,
+        bool enableHotReload = false
+    )
+    {
+        if (string.IsNullOrWhiteSpace(scope))
+            throw new ArgumentException("Scope cannot be null or whitespace.", nameof(scope));
+
+        var normalizedScope = scope.Trim();
+        FileLocalizationProvider? provider = null;
+        provider = new FileLocalizationProvider(
+            filePath,
+            normalizedScope,
+            parser,
+            priority,
+            enableHotReload: false,
+            onExternalChanged: () =>
+            {
+                if (
+                    provider is not null
+                    && _scopes.TryGetValue(normalizedScope, out var s)
+                    && s.ContainsProvider(provider)
+                )
+                    s.ReloadAndNotify();
+            }
+        );
+        RegisterProvider(provider);
+        if (enableHotReload && provider.TryStartWatcher() is false)
+        {
+            RaiseError(
+                new LocalizationErrorEventArgs(
+                    normalizedScope,
+                    provider.FilePath,
+                    $"Hot-reload watcher was not started because parent directory of '{provider.FilePath}' does not currently exist. Call TryStartWatcher() after creating the directory."
                 )
             );
         }
